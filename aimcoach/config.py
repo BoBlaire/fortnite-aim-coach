@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import ipaddress
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +13,6 @@ DEFAULTS: dict = {
     "general": {"data_dir": "data"},
     "dashboard": {"host": "127.0.0.1", "port": 8788, "open_in": "edge-app", "live_hz": 60},
     "controller": {
-        "backend": "xinput",
         "poll_hz": 1000,          # how often the logger asks XInput for the state
         "slot": "auto",           # "auto" or 0-3 (XInput player slot)
         "stall_warn_ms": 20,      # a gap this long between polls counts as a stall
@@ -75,21 +73,69 @@ class Config:
             d.mkdir(parents=True, exist_ok=True)
 
 
+# Allowed range (inclusive) of every number. A key's type is its default's type:
+# an int default takes whole numbers only, a float default takes any number.
+RANGES: dict = {
+    "dashboard": {"port": (1024, 65535), "live_hz": (1, 240)},
+    "controller": {"poll_hz": (60, 4000), "stall_warn_ms": (1, 1000), "live_buffer_s": (1, 600),
+                   "idle_gap_ms": (5, 1000)},
+    "deadzone": {"countdown_s": (0, 30), "duration_s": (2, 120), "start_pct": (0, 50),
+                 "margin_pct": (0, 20), "moved_abort_pct": (1, 100)},
+    "rate_test": {"duration_s": (1, 60), "min_reports": (5, 10000)},
+    "capture": {"crop_px": (64, 2048), "fps": (1, 500), "keep_sample_frames": (0, 200)},
+    "session": {"length_s": (10, 3600), "countdown_s": (0, 30)},
+}
+CHOICES: dict = {("dashboard", "open_in"): ("edge-app", "browser", "none")}
+
+
+def _check_override(override: dict) -> None:
+    """Unknown sections/keys (usually typos) and wrong types, before merging."""
+    for section, values in override.items():
+        if section not in DEFAULTS:
+            raise ConfigError(f"unknown section [{section}] (known: {', '.join(DEFAULTS)})")
+        if not isinstance(values, dict):
+            raise ConfigError(f"{section} must be a [{section}] section, not a single value")
+        for key, value in values.items():
+            name = f"{section}.{key}"
+            if key not in DEFAULTS[section]:
+                raise ConfigError(f"unknown setting {name} (known: {', '.join(DEFAULTS[section])})")
+            default = DEFAULTS[section][key]
+            if (section, key) == ("controller", "slot"):
+                if value != "auto" and (type(value) is not int or value not in (0, 1, 2, 3)):
+                    raise ConfigError(f"{name} must be \"auto\" or 0-3 (got {value!r})")
+            elif isinstance(default, bool):
+                if not isinstance(value, bool):
+                    raise ConfigError(f"{name} must be true or false (got {value!r})")
+            elif isinstance(default, int):
+                if type(value) is not int:
+                    raise ConfigError(f"{name} must be a whole number (got {value!r})")
+            elif isinstance(default, float):
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ConfigError(f"{name} must be a number (got {value!r})")
+            elif isinstance(default, str):
+                if not isinstance(value, str) or not value.strip():
+                    raise ConfigError(f"{name} must be text (got {value!r})")
+
+
 def _validate(raw: dict) -> None:
-    host = str(raw["dashboard"]["host"]).strip().lower()
-    # Hard rule: the dashboard is only ever reachable from this PC.
-    try:
-        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        loopback = False
-    if not loopback:
+    # Hard rule: the dashboard is only ever reachable from this PC. Exactly 127.0.0.1:
+    # the server is IPv4-only and its Host check knows only this address.
+    host = raw["dashboard"]["host"]
+    if host != "127.0.0.1":
         raise ConfigError(f"dashboard.host must be 127.0.0.1 (got {host!r}): the dashboard never leaves this PC")
-    slot = raw["controller"]["slot"]
-    if slot != "auto" and slot not in (0, 1, 2, 3):
-        raise ConfigError(f"controller.slot must be \"auto\" or 0-3 (got {slot!r})")
-    hz = raw["controller"]["poll_hz"]
-    if not (60 <= hz <= 4000):
-        raise ConfigError(f"controller.poll_hz must be between 60 and 4000 (got {hz})")
+    for section, keys in RANGES.items():
+        for key, (lo, hi) in keys.items():
+            v = raw[section][key]
+            if not (lo <= v <= hi):
+                raise ConfigError(f"{section}.{key} must be between {lo} and {hi} (got {v})")
+    for (section, key), allowed in CHOICES.items():
+        if raw[section][key] not in allowed:
+            raise ConfigError(f"{section}.{key} must be one of {', '.join(map(repr, allowed))} "
+                              f"(got {raw[section][key]!r})")
+    dz = raw["deadzone"]
+    if dz["moved_abort_pct"] <= dz["start_pct"] + dz["margin_pct"]:
+        raise ConfigError("deadzone.moved_abort_pct must be above start_pct + margin_pct "
+                          f"(got {dz['moved_abort_pct']} vs {dz['start_pct']} + {dz['margin_pct']})")
 
 
 def load_config(path: Path | None = None, root: Path | None = None) -> Config:
@@ -97,8 +143,12 @@ def load_config(path: Path | None = None, root: Path | None = None) -> Config:
     path = path or root / "config.toml"
     override = {}
     if path.exists():
-        with open(path, "rb") as fh:
-            override = tomllib.load(fh)
+        try:
+            with open(path, "rb") as fh:
+                override = tomllib.load(fh)
+        except tomllib.TOMLDecodeError as e:
+            raise ConfigError(f"isn't valid TOML: {e}") from None
+    _check_override(override)
     raw = _merge(DEFAULTS, override)
     _validate(raw)
     return Config(raw=raw, root=root)

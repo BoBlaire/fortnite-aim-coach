@@ -108,6 +108,18 @@ Results are saved per controller with the date, so the Drift history chart
 shows if a stick gets worse over time. Give each controller a name on the
 Devices page.
 
+## Settings and the database
+
+`config.toml` is checked when the app starts. A typo in a section or setting
+name, a value of the wrong type (`"1000"` instead of `1000`, `5.5` where a whole
+% is needed) or a value out of range stops the app with a message naming the
+setting, instead of being ignored. `dashboard.host` must be exactly `127.0.0.1`.
+
+The database (`data/aimcoach.db`) is upgraded in numbered steps. Each step
+applies completely or not at all, so a failed upgrade never leaves a half-made
+database. A database from a newer version of the app, or a file that isn't a
+database, stops the app with a message saying what to do.
+
 ## Folder layout
 
 ```
@@ -127,7 +139,8 @@ aimcoach/
     rates.py            report-rate maths
   web/                  dashboard (HTML, CSS, JS, vendored uPlot)
 tests/                  unit tests
-data/                   database and logs (created on first run, not in git)
+data/                   database and logs (created on first run, not in git;
+                        the log rotates at about 1 MB, three old files kept)
 ```
 
 ## Milestones

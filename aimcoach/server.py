@@ -44,10 +44,18 @@ class App:
         self._cancel = threading.Event()
 
     def conn(self):
+        """This thread's own connection (sqlite3 connections mustn't be shared)."""
         c = getattr(self._local, "conn", None)
         if c is None:
             c = self._local.conn = db.connect(self.cfg.db_path)
         return c
+
+    def close_conn(self) -> None:
+        """Close this thread's connection: request and job threads end afterwards."""
+        c = getattr(self._local, "conn", None)
+        if c is not None:
+            self._local.conn = None
+            c.close()
 
     # -- read endpoints ---------------------------------------------------------------
     def status(self, q) -> dict:
@@ -122,6 +130,8 @@ class App:
             log.exception("test failed")
             with self._job_lock:
                 self.job.update(phase="error", phase_ends=None, message=f"The test failed: {e}")
+        finally:
+            self.close_conn()
 
     def _record(self, seconds: float, phase: str, message: str) -> tuple[list, Recorder, dict]:
         device = self.mgr.device
@@ -199,6 +209,12 @@ def make_handler(app: App):
 
         def log_message(self, fmt, *args):
             log.debug("%s %s", self.address_string(), fmt % args)
+
+        def finish(self):
+            try:
+                super().finish()
+            finally:
+                app.close_conn()  # each connection is served by its own thread, which ends here
 
         def _send(self, status, body: bytes, ctype: str, cache: bool = False):
             self.send_response(status)

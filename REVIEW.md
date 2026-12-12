@@ -16,6 +16,7 @@ Date: 2026-12-12. Reviewed version: 0.1.0 (Milestone 1 of 6). No code was change
 ## Progress
 
 - **Batch 1 (reliability core): done 2026-12-12.** F1, F2, F7, F10, F23, F24 fixed, each with a test that failed first (`tests/test_controller.py`, 8 tests). Found on the way: a logger child killed while waiting on the shared stop event left that event's lock held, so the next `stop()` hung; each child now gets its own event. Full suite 31/31. Live check without a pad: 2 min of 6 threads polling `/api/status` (12,695 requests, all 200, no server errors); after the server was stopped no logger process was left. The 2-minute run with the controller is still to do (pad was off).
+- **Batch 2 (database + config): done 2026-12-12.** F8 (migrations atomic, newer or corrupt database refused with a message), F18 (every setting type- and range-checked, unknown sections and keys rejected, host exactly 127.0.0.1, bad TOML caught), F26 (log rotates at about 1 MB with three old files; each request or test thread closes its database connection), F28 (dead `controller.backend` key removed; `connected_slots()` kept for Batch 4's slot list). 11 new tests, each failed first. Full suite 42/42. Live check without a pad: 2 min of 6 threads on `/api/status`, `/api/devices`, `/api/deadzone` (12,382 requests, all 200, no server errors); no process left after stopping. The run with the controller is still to do.
 
 ## 1. Summary: the top 5
 

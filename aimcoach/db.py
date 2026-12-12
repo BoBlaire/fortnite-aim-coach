@@ -47,20 +47,42 @@ MIGRATIONS: list[str] = [
 
 def connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=10, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+    except sqlite3.Error:
+        conn.close()
+        raise
     return conn
+
+
+class StorageError(Exception):
+    """The database can't be used as it is; the message says what to do."""
 
 
 def init_db(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = connect(path)
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    try:
+        conn = connect(path)
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.DatabaseError as e:
+        raise StorageError(f"{path} isn't a readable database ({e}). Move it somewhere else (the app then "
+                           "starts a new, empty one) or restore a backup.") from None
+    if version > len(MIGRATIONS):
+        conn.close()
+        raise StorageError(f"{path} was made by a newer version of the aim coach (schema {version}; this "
+                           f"version knows up to {len(MIGRATIONS)}). Update the app, or move the file away.")
     for i, sql in enumerate(MIGRATIONS[version:], start=version + 1):
-        with conn:
-            conn.executescript(sql)
-            conn.execute(f"PRAGMA user_version = {i}")
+        # executescript() commits first and then runs in autocommit, so the transaction
+        # has to be part of the script: either the whole migration applies or none of it.
+        try:
+            conn.executescript(f"BEGIN;\n{sql}\nPRAGMA user_version = {i};\nCOMMIT;")
+        except sqlite3.Error:
+            if conn.in_transaction:
+                conn.rollback()
+            conn.close()
+            raise
     return conn
 
 

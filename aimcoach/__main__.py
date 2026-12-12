@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import logging.handlers
 import sys
 import time
 
@@ -18,7 +19,9 @@ from .config import ConfigError, load_config
 def setup_logging(cfg) -> None:
     cfg.ensure_dirs()
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
-    fh = logging.FileHandler(cfg.log_dir / "aimcoach.log", encoding="utf-8")
+    # About 1 MB per file, three old files kept (aimcoach.log.1 ... .3).
+    fh = logging.handlers.RotatingFileHandler(cfg.log_dir / "aimcoach.log", maxBytes=1_000_000, backupCount=3,
+                                              encoding="utf-8")
     fh.setFormatter(fmt)
     sh = logging.StreamHandler()
     sh.setFormatter(fmt)
@@ -95,6 +98,10 @@ def main(argv=None) -> int:
     setup_logging(cfg)
     try:
         return globals()[f"cmd_{args.cmd}"](cfg, args) or 0
+    except db.StorageError as e:
+        print(f"Database: {e}")
+        logging.getLogger("aimcoach").error("database: %s", e)
+        return 2
     except KeyboardInterrupt:
         return 0
 

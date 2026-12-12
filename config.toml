@@ -1,5 +1,6 @@
 # Fortnite Aim Coach settings. Every value is optional: anything left out falls
 # back to the default in aimcoach/config.py. Restart the app after changing this.
+# Unknown names, wrong types and out-of-range values stop the app with a message.
 
 [general]
 data_dir = "data"                 # database and logs
@@ -11,7 +12,6 @@ open_in = "edge-app"              # "edge-app" (its own window), "browser" or "n
 live_hz = 60                      # live stick view updates per second
 
 [controller]
-backend = "xinput"                # Xbox and GameSir (XInput mode). SDL mode comes with the GameSir.
 poll_hz = 1000                    # how often the logger reads the controller
 slot = "auto"                     # "auto" or 0-3
 stall_warn_ms = 20                # a gap this long between reads is counted as a stall
