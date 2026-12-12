@@ -162,6 +162,42 @@ chart shows if a stick gets worse over time. Two identical pads share one
 history (see "One entry per model" above). Give each model a name on the
 Devices page.
 
+## Capture test (before Milestone 2)
+
+`tools/capture_spike.py` checks whether the screen can be read fast enough for
+Milestone 2. It reads a 480×480 crop from the centre of the main monitor with
+DXGI Desktop Duplication (the `dxcam` package) and reports:
+- new frames per second;
+- frames Windows says were missed;
+- how old each frame was when it arrived;
+- how long the copy took;
+- CPU use.
+
+It keeps **no pictures**, only those numbers, in `data/spikes/`. Like a screen
+recorder, it only reads the screen and never touches the game.
+
+It runs in the project's own Python environment, `.venv` (not in git). These
+commands create it once and install the three packages the owner approved:
+
+```powershell
+py -3.13 -m venv .venv
+```
+
+```powershell
+.venv\Scripts\python -m pip install --only-binary :all: dxcam==0.3.0 numpy==2.5.5 comtypes==1.5.0
+```
+
+Then, one run per display mode, each in the same Creative aim map:
+
+```powershell
+.venv\Scripts\python -X utf8 tools\capture_spike.py --mode fullscreen
+```
+
+It beeps twice, waits 10 s so you can switch to the game and start playing,
+measures for 60 s, then gives one long beep. Run it again with `--mode
+borderless` after changing Fortnite's Window Mode. The app itself still needs
+no packages.
+
 ## Settings and the database
 
 `config.toml` is checked when the app starts. A typo in a section or setting
@@ -193,6 +229,7 @@ aimcoach/
     rates.py            report-rate maths
   web/                  dashboard (HTML, CSS, JS, vendored uPlot)
 tests/                  unit tests
+tools/capture_spike.py  capture test before Milestone 2 (uses .venv; not app code)
 THIRD_PARTY.md          code and ideas from elsewhere, with licences and sources
 data/                   database and logs (created on first run, not in git;
                         the log rotates at about 1 MB, three old files kept)

@@ -4,3 +4,6 @@ __pycache__/
 
 # not for GitHub
 .vscode/
+
+# project-only Python environment for the capture test (dxcam, numpy, comtypes)
+.venv/

@@ -33,5 +33,20 @@ The research behind these, with quotes and how sure each source is, is in
 
 ## Packages
 
-None yet: Milestone 1 uses only Python's standard library. Each package added
-later is listed here with its licence, after the owner has approved it.
+The app itself still uses only Python's standard library. Only the capture
+test (`tools/capture_spike.py`) uses packages, installed in the project's own
+`.venv`, each one approved by the owner (2026-12-12):
+
+| Package | Version | Licence | Publisher | Used for |
+|---|---|---|---|---|
+| [dxcam](https://pypi.org/project/dxcam/) | 0.3.0 | MIT | ra1nty ([source](https://github.com/ra1nty/DXcam)) | Reading the screen with DXGI Desktop Duplication |
+| [numpy](https://pypi.org/project/numpy/) | 2.5.5 | BSD-3-Clause (bundled parts: 0BSD, MIT, Zlib, CC0-1.0) | NumPy developers | Needed by dxcam: frames are numpy arrays |
+| [comtypes](https://pypi.org/project/comtypes/) | 1.5.0 | MIT | Thomas Heller / enthought | Needed by dxcam: talks to DirectX through COM |
+
+None of their code is copied into the project. `tools/capture_spike.py` reads
+`DXGI_OUTDUPL_FRAME_INFO` by putting a small subclass in place of dxcam's own
+structure while it measures. That tells a new image from a pointer-only update;
+dxcam itself isn't changed on disk.
+
+Each package added later is listed here with its licence, after the owner has
+approved it.

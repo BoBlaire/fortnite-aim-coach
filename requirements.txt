@@ -1,7 +1,13 @@
 # Milestone 1 needs only Python 3.11+ (3.13 tested) and its standard library:
 # ctypes (XInput), multiprocessing, sqlite3, tomllib, http.server, unittest.
-# Nothing to pip install yet. Later milestones add packages, each one only
+# The app needs nothing from pip. Later milestones add packages, each one only
 # after the owner says yes to it.
+#
+# The capture test (tools/capture_spike.py) uses these, approved 2026-12-12,
+# installed in the project's own .venv (see README "Capture test"):
+#   dxcam==0.3.0      MIT, by ra1nty: screen reading (DXGI Desktop Duplication)
+#   numpy==2.5.5      BSD-3-Clause: needed by dxcam
+#   comtypes==1.5.0   MIT: needed by dxcam
 #
 # The dashboard's chart library is vendored, not installed (copied from the
 # Roblox CCU tracker): uPlot 1.6.32 (MIT, by Leon Sorokin) in aimcoach/web/vendor/
