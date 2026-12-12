@@ -33,9 +33,10 @@ The research behind these, with quotes and how sure each source is, is in
 
 ## Packages
 
-The app itself still uses only Python's standard library. Only the capture
-test (`tools/capture_spike.py`) uses packages, installed in the project's own
-`.venv`, each one approved by the owner (2026-12-12):
+Sessions (Milestone 2) and the capture test (`tools/capture_spike.py`) use
+these packages, installed in the project's own `.venv`, each one approved by
+the owner (2026-12-12). Everything else in the app is Python's standard library,
+and the app still runs without them (sessions are then switched off):
 
 | Package | Version | Licence | Publisher | Used for |
 |---|---|---|---|---|
@@ -43,10 +44,13 @@ test (`tools/capture_spike.py`) uses packages, installed in the project's own
 | [numpy](https://pypi.org/project/numpy/) | 2.5.5 | BSD-3-Clause (bundled parts: 0BSD, MIT, Zlib, CC0-1.0) | NumPy developers | Needed by dxcam: frames are numpy arrays |
 | [comtypes](https://pypi.org/project/comtypes/) | 1.5.0 | MIT | Thomas Heller / enthought | Needed by dxcam: talks to DirectX through COM |
 
-None of their code is copied into the project. `tools/capture_spike.py` reads
-`DXGI_OUTDUPL_FRAME_INFO` by putting a small subclass in place of dxcam's own
-structure while it measures. That tells a new image from a pointer-only update;
-dxcam itself isn't changed on disk.
+None of their code is copied into the project. `aimcoach/capture/worker.py`
+(and `tools/capture_spike.py`) read `DXGI_OUTDUPL_FRAME_INFO` by putting a small
+subclass in place of dxcam's own structure, inside the recorder process only.
+That tells a new image from a pointer-only update and gives the time Windows
+showed each frame. The recorder also turns off dxcam's multi-threaded colour
+conversion (`set_parallel_pixels_threshold`, a public dxcam setting). dxcam
+itself isn't changed on disk.
 
 Each package added later is listed here with its licence, after the owner has
 approved it.

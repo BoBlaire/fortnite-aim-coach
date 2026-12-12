@@ -24,6 +24,8 @@ class PythonVersionTests(unittest.TestCase):
         cmd = (ROOT / "aim.cmd").read_text(encoding="utf-8")
         self.assertNotIn('set "PYEXE=python"', cmd)        # could be the Store stub
         self.assertNotIn(" -3 -X", cmd)                     # "any Python 3" could be 3.10
+        # Milestone 2: the project's .venv (with the capture packages) comes first
+        self.assertLess(cmd.index(r".venv\Scripts\python.exe"), cmd.index("Python313"))
 
 
 class ConfigFileTests(unittest.TestCase):

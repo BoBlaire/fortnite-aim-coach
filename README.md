@@ -1,19 +1,27 @@
 # Fortnite Aim Coach
 
 A passive coach for controller aim in Fortnite Creative aim maps. It reads your
-controller (and, from Milestone 2, a small crop of your screen) while you play,
-then scores your aim afterwards and suggests settings changes.
+controller and a small crop of your screen while you play, then scores your aim
+afterwards and suggests settings changes.
 
-**Status: Milestone 1 of 6** (controller logger, live stick view, report-rate
-test, deadzone test).
+**Status: Milestone 2 of 6.** Built: the controller logger, live stick view,
+report-rate and deadzone tests (Milestone 1), and recorded sessions, with the
+controller and the screen crop on one clock (Milestone 2). Not yet built: target
+detection, scoring and suggestions.
 
 ## What it never does
 
 - It only **reads** the controller (XInput `Get` calls). It never sends inputs,
   emulates or remaps a controller, and has no virtual-device or macro code.
+- It only **reads** the screen during a session, like a screen recorder (DXGI
+  Desktop Duplication), and only a square from the middle of the main monitor.
+- The Start/Stop keys are read the way any program can ask whether a key is
+  down. Nothing registers, blocks or sends keys, so the game still gets them.
 - It never touches Fortnite: no process access, no memory reads, no injection,
   no overlay, no files in Fortnite's folders.
 - Feedback only appears in the dashboard after a test or session, never in game.
+  While a session records, the dashboard shows only the time left: no stick
+  values, no rates. The only signal during play is the start and end beeps.
 - The dashboard listens on `127.0.0.1` only (the app refuses to start with any
   other address in `config.toml`) and nothing is uploaded. It only accepts
   requests addressed to this PC's own names, its pages may not be shown inside
@@ -25,9 +33,23 @@ test, deadzone test).
 Python 3.11 or newer (3.13 and 3.11 tested). `aim.cmd` looks for 3.13 in its
 usual install folder, then asks the `py` launcher for 3.13, 3.12 or 3.11, and
 says so plainly if none is there; it never falls back to plain `python` (which
-can be the Microsoft Store stub). Milestone 1 needs **no packages**: everything
-is Python's standard library. The chart library (uPlot, MIT) is a vendored file
-in `aimcoach/web/vendor/`.
+can be the Microsoft Store stub). The chart library (uPlot, MIT) is a vendored
+file in `aimcoach/web/vendor/`.
+
+Recording sessions needs three packages, approved by the owner, in the
+project's own environment `.venv` (not in git). `aim.cmd` uses `.venv` first
+when it exists. Create it once:
+
+```powershell
+py -3.13 -m venv .venv
+```
+
+```powershell
+.venv\Scripts\python -m pip install --only-binary :all: dxcam==0.3.0 numpy==2.5.5 comtypes==1.5.0
+```
+
+Without them, everything except sessions still works, and the Sessions page
+says what's missing.
 
 ## Run it (from VS Code's terminal in this folder)
 
@@ -162,6 +184,58 @@ chart shows if a stick gets worse over time. Two identical pads share one
 history (see "One entry per model" above). Give each model a name on the
 Devices page.
 
+### Sessions (Milestone 2)
+
+1. Put Fortnite in **Windowed Fullscreen** on the main monitor, with its frame
+   rate limit at your refresh rate. Exclusive Fullscreen also records, but
+   alt-tabbing in or out makes Windows interrupt screen reading for a moment.
+2. On the **Sessions** page, type the map's island code and the game version
+   (or the date). Both are remembered for next time: results from different
+   patches shouldn't be compared. Press **Start session**, or press **F9** in
+   the game.
+3. Three short beeps, then a higher beep: it's recording. One long beep at the
+   end (2 minutes by default). **F10**, or **Stop and keep it** on the page,
+   ends it early and keeps it. **Discard** throws it away.
+4. The session's page shows how the recording went.
+
+**What gets recorded:**
+- **Controller:** every report from the logger (the same 1000 Hz reads as the
+  tests).
+- **Screen:** every new frame of a 480×480 square from the middle of the main
+  monitor, losslessly (about 0.7 MB a frame, roughly 13 GB for 2 minutes at
+  165 fps).
+
+**One clock:** each frame carries the time Windows showed it, read from
+QueryPerformanceCounter. That's the same clock that timestamps the controller
+reports (`time.perf_counter_ns`, checked by a test), so "stick moved" and
+"screen changed" line up to the microsecond. The page also shows how long
+frames took to reach the recorder (about 1–2 ms).
+
+**What the page checks:**
+- **Frame rate:** new frames per second against the expected rate
+  (`capture.fps`). Below 80% of it gets a warning: Fortnite caps its frame rate
+  in menus and when it's in the background.
+- **Missed frames:** frames Windows merged before the recorder saw them.
+- **Long gaps:** gaps longer than 25 ms between frames, with when they happened.
+- **Interruptions:** times Windows interrupted screen reading.
+- **The controller:** logger stalls, possibly skipped reports, and
+  disconnects. If the controller or the screen recorder drops out, the session
+  stops there and is saved as "incomplete".
+
+**What's kept:**
+- **For every session:** 12 stills, the controller reports, the frame times
+  and all the numbers, in the database and the session folder
+  `data/sessions/<date-time>/`.
+- **Raw frames:** only for the newest 3 sessions (`capture.keep_recordings`),
+  until Milestone 3's analysis can use and then delete them.
+- **Deleting by hand:** each session's page can delete just its raw frames, or
+  the whole session.
+
+**How the recorder works:** it runs in its own process. dxcam's colour
+conversion is pinned to one thread there: by default it starts threads on
+every core for a crop this size, and those took 12 cores and stalled the
+controller logger in the first live test.
+
 ## Capture test (before Milestone 2)
 
 `tools/capture_spike.py` checks whether the screen can be read fast enough for
@@ -195,8 +269,8 @@ Then, one run per display mode, each in the same Creative aim map:
 
 It beeps twice, waits 10 s so you can switch to the game and start playing,
 measures for 60 s, then gives one long beep. Run it again with `--mode
-borderless` after changing Fortnite's Window Mode. The app itself still needs
-no packages.
+borderless` after changing Fortnite's Window Mode. The results (156 new frames
+per second in both modes on the owner's PC) are in REVIEW.md, Batch 7.
 
 ## Settings and the database
 
@@ -219,7 +293,13 @@ aimcoach/
   __main__.py           command line: serve, probe
   config.py             defaults + config.toml, with the 127.0.0.1 check
   db.py                 SQLite schema (numbered migrations) and queries
-  server.py             dashboard server, live stream, test jobs
+  server.py             dashboard server, live stream, test and session jobs
+  sessions.py           session parts: packing, summaries, stills, clean-up, beeps
+  hotkeys.py            read-only F9/F10 watcher (GetAsyncKeyState)
+  capture/
+    worker.py           the screen-capture process (dxcam, centre crop)
+    manager.py          main-process side: start, stop, messages
+    frames.py           recording format, timing summary, PNG stills
   controller/
     xinput.py           read-only XInput bindings (ctypes)
     logger.py           the logger process
@@ -231,14 +311,14 @@ aimcoach/
 tests/                  unit tests
 tools/capture_spike.py  capture test before Milestone 2 (uses .venv; not app code)
 THIRD_PARTY.md          code and ideas from elsewhere, with licences and sources
-data/                   database and logs (created on first run, not in git;
-                        the log rotates at about 1 MB, three old files kept)
+data/                   database, logs and sessions/ (created on first run, not
+                        in git; the log rotates at about 1 MB, three old files kept)
 ```
 
 ## Milestones
 
 1. ✅ Controller logger + deadzone test
-2. Screen capture (DXGI) + timestamp sync
+2. ✅ Screen capture (DXGI) + timestamp sync
 3. Target calibration + detection
 4. Metrics + scoring (unit-tested with synthetic flicks)
 5. Full dashboard: sessions, profiles, runs

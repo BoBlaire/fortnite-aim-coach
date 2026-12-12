@@ -31,17 +31,22 @@ flick_s = 15                      # how long the flick phase lasts
 duration_s = 5                    # move both sticks in circles for this long
 min_reports = 50
 
-# --- used from later milestones -------------------------------------------
 [capture]
+# Milestone 2: a session records this square from the middle of the main monitor, every new
+# frame, losslessly (about 0.7 MB per frame: roughly 13 GB for 2 minutes at 165 fps).
 crop_px = 480                     # square crop around the crosshair (3440x1440 -> centre 1720,720)
-fps = 165
-delete_video_after_analysis = true
-keep_sample_frames = 12           # small stills kept per run for the results page
+fps = 165                         # frame rate to expect: your refresh rate and Fortnite's limit
+big_gap_ms = 25.0                 # gaps between frames longer than this are reported
+keep_recordings = 3               # raw frames of only the newest N sessions stay on disk
+delete_video_after_analysis = true   # from Milestone 3: delete the raw frames once analysed
+keep_sample_frames = 12           # small stills kept per session for the results page
 
 [hotkeys]
+# Function keys F1-F24, read while the game is in front. Read only: the game still gets them.
 start = "F9"
 stop = "F10"
 
 [session]
-length_s = 120
-countdown_s = 3
+length_s = 120                    # recording length; F10 or the Stop button ends it early
+countdown_s = 3                   # beeps before the recording starts
+beeps = true                      # countdown, start and end beeps (the only signal during play)

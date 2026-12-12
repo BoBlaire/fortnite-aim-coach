@@ -59,6 +59,31 @@ MIGRATIONS: list[str] = [
     ALTER TABLE rate_tests ADD COLUMN at_least INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE rate_tests ADD COLUMN details TEXT;
     """,
+    # 3: Milestone 2 - recorded sessions (controller + screen crop on one clock)
+    """
+    CREATE TABLE sessions (
+        id INTEGER PRIMARY KEY,
+        device_id INTEGER REFERENCES devices(id),
+        created_at REAL NOT NULL,          -- wall-clock time the recording started
+        folder TEXT NOT NULL UNIQUE,       -- data/sessions/<folder>: raw frames + stills
+        map TEXT, game_version TEXT,       -- typed in by the owner (review F16)
+        planned_s REAL NOT NULL, length_s REAL NOT NULL,
+        status TEXT NOT NULL,              -- 'ok', 'warnings' or 'incomplete'
+        stopped_by TEXT,                   -- 'time', 'hotkey', 'dashboard', 'controller', 'capture'
+        crop_px INTEGER NOT NULL,
+        frames INTEGER NOT NULL, capture_fps REAL, missed_frames INTEGER, big_gaps INTEGER, max_gap_ms REAL,
+        reports INTEGER NOT NULL, report_hz REAL,
+        recording INTEGER NOT NULL DEFAULT 1,   -- 1 while frames.raw is still on disk
+        details TEXT                       -- JSON: full capture / controller / sync numbers, warnings
+    );
+    CREATE INDEX sessions_time ON sessions (created_at);
+    CREATE TABLE session_data (
+        session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        t_start_ns INTEGER NOT NULL,       -- perf_counter_ns (QueryPerformanceCounter) at the start
+        samples BLOB NOT NULL,             -- controller reports, packed (see aimcoach/sessions.py)
+        frames BLOB NOT NULL               -- frame times, packed (see aimcoach/capture/frames.py)
+    );
+    """,
 ]
 
 
@@ -196,3 +221,82 @@ def rate_history(conn, device_id: int, limit: int = 50) -> list[dict]:
         item["details"] = json.loads(item["details"] or "{}")
         out.append(item)
     return out
+
+
+# -- sessions (Milestone 2) -----------------------------------------------------------
+SESSION_COLS = ("device_id", "created_at", "folder", "map", "game_version", "planned_s", "length_s", "status",
+                "stopped_by", "crop_px", "frames", "capture_fps", "missed_frames", "big_gaps", "max_gap_ms",
+                "reports", "report_hz")
+
+
+def save_session(conn, row: dict, details: dict, t_start_ns: int, samples: bytes, frames: bytes) -> int:
+    """One transaction: the session row and its packed samples and frame times."""
+    with conn:
+        cur = conn.execute(f"INSERT INTO sessions ({', '.join(SESSION_COLS)}, details) "
+                           f"VALUES ({', '.join('?' * (len(SESSION_COLS) + 1))})",
+                           tuple(row[k] for k in SESSION_COLS) + (json.dumps(details),))
+        sid = cur.lastrowid
+        conn.execute("INSERT INTO session_data (session_id, t_start_ns, samples, frames) VALUES (?, ?, ?, ?)",
+                     (sid, t_start_ns, samples, frames))
+        return sid
+
+
+def _session_row(r) -> dict:
+    item = dict(r)
+    item["details"] = json.loads(item.get("details") or "{}")
+    return item
+
+
+def list_sessions(conn, limit: int = 200) -> list[dict]:
+    rows = conn.execute("SELECT s.*, COALESCE(d.label, d.name) AS device FROM sessions s "
+                        "LEFT JOIN devices d ON d.id = s.device_id ORDER BY s.created_at DESC LIMIT ?", (limit,))
+    out = []
+    for r in rows:
+        item = _session_row(r)
+        item["warning_count"] = len(item["details"].get("warnings", []))
+        item.pop("details")
+        out.append(item)
+    return out
+
+
+def get_session(conn, session_id: int, with_data: bool = False) -> dict | None:
+    r = conn.execute("SELECT s.*, COALESCE(d.label, d.name) AS device FROM sessions s "
+                     "LEFT JOIN devices d ON d.id = s.device_id WHERE s.id = ?", (session_id,)).fetchone()
+    if r is None:
+        return None
+    item = _session_row(r)
+    if with_data:
+        d = conn.execute("SELECT t_start_ns, samples, frames FROM session_data WHERE session_id = ?",
+                         (session_id,)).fetchone()
+        item["data"] = dict(d) if d else None
+    return item
+
+
+def last_session_inputs(conn) -> dict:
+    r = conn.execute("SELECT map, game_version, planned_s FROM sessions ORDER BY created_at DESC LIMIT 1").fetchone()
+    return dict(r) if r else {}
+
+
+def set_recording_gone(conn, session_id: int) -> None:
+    with conn:
+        conn.execute("UPDATE sessions SET recording = 0 WHERE id = ?", (session_id,))
+
+
+def sessions_with_recording(conn) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT id, folder FROM sessions WHERE recording = 1 ORDER BY created_at DESC")]
+
+
+def delete_session(conn, session_id: int) -> str | None:
+    """Delete the rows; returns the folder name (the caller removes the files), or None."""
+    with conn:
+        r = conn.execute("SELECT folder FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if r is None:
+            return None
+        conn.execute("DELETE FROM session_data WHERE session_id = ?", (session_id,))
+        conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        return r["folder"]
+
+
+def session_folders(conn) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT folder FROM sessions")}

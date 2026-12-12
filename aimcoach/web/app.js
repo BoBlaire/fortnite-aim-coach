@@ -229,9 +229,9 @@ async function watchJob() {
     }
   } finally { S.jobWatching = false; }
 }
-async function startJob(kind) {
+async function startJob(kind, body = {}) {
   let r;
-  try { r = await post("job/" + kind); } catch (e) { toast(`Couldn't start the test: ${esc(e.message)}`, 7000); return; }
+  try { r = await post("job/" + kind, body); } catch (e) { toast(`Couldn't start: ${esc(e.message)}`, 7000); return; }
   if (!r.ok) { toast(esc(r.message)); return; }
   S.job = r.job;
   if (S.current && S.current.onJob) S.current.onJob(S.job);
@@ -545,12 +545,161 @@ async function viewDeadzone(root, arg) {
   };
 }
 
+// ---------------------------------------------------------------- sessions view (Milestone 2)
+const mmss = s => s == null ? "–" : `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+const STATUS_TEXT = { ok: "Clean", warnings: "Warnings", incomplete: "Incomplete" };
+const STOPPED_TEXT = { time: "ran the full time", hotkey: "stopped with the hotkey", dashboard: "stopped from the dashboard",
+  controller: "stopped: controller disconnected", capture: "stopped: screen capture failed" };
+
+async function viewSessions(root, arg) {
+  if (arg) return viewSession(root, +arg);
+  const gen = S.viewGen, alive = () => S.viewGen === gen;
+  setCrumbs(`<h1>Sessions</h1><span class="sub">Controller and screen, recorded together</span>`);
+  const data = await api("sessions");
+  const keys = data.hotkeys;
+  root.innerHTML = `<div class="page">
+    <section class="panel"><div id="ses-run"></div></section>
+    <section class="panel"><div class="panel-head"><h2>Recorded sessions</h2>
+      <span class="hint">Raw frames of the newest ${data.keep_recordings} stay on disk until analysis exists (Milestone 3); stills and timings stay for all.</span></div>
+      <div id="ses-list"></div></section></div>`;
+  const page = root.firstElementChild;
+  const inp = data.inputs;
+
+  const idle = () => {
+    const blocked = !data.capture.ok ? callout("warn", `<b>Screen capture isn't available.</b> ${esc(data.capture.message)}`)
+      : S.status && S.status.state !== "connected" ? callout("warn", `<b>${esc((S.status && S.status.message) || "No controller connected.")}</b>`) : "";
+    $("#ses-run", page).innerHTML = `<div class="runner">
+      <svg class="count-ring" viewBox="0 0 180 180"><circle class="bg" cx="90" cy="90" r="78"/><rect x="58" y="62" width="64" height="56" rx="8" style="fill:none;stroke:var(--ink-3);stroke-width:3"/><circle cx="90" cy="90" r="11" style="fill:var(--crit);stroke:none"/></svg>
+      <div style="flex:1"><h3>Record a session</h3>
+        <div class="form-row">
+          <label class="field">Map / island code<input id="ses-map" maxlength="80" value="${esc(inp.map)}" placeholder="e.g. 2653-4796-4758"></label>
+          <label class="field">Game version or date<input id="ses-ver" maxlength="40" value="${esc(inp.game_version)}" placeholder="e.g. v33.10"></label>
+          <label class="field">Length (s)<input id="ses-len" class="short" type="number" min="10" max="3600" step="10" value="${Math.round(inp.length_s)}"></label>
+          <button class="btn btn-primary" id="ses-go" ${data.capture.ok ? "" : "disabled"}>${ICON.play}Start session</button>
+        </div>
+        <ol class="steps">
+          <li>Put Fortnite in <b>Windowed Fullscreen</b> on the main monitor and load into your aim map.</li>
+          <li>Press Start here, or <span class="kbd">${esc(keys.start)}</span> in the game. ${data.countdown_s ? `${data.countdown_s} short beeps, then a higher beep: recording.` : "A beep: recording."}</li>
+          <li>Play. One long beep means it's done; <span class="kbd">${esc(keys.stop)}</span> stops early and keeps it.</li>
+          <li>Nothing about your aim is shown until the session ends. Feedback is never shown during play.</li></ol>
+        ${blocked}</div></div>`;
+    const go = $("#ses-go", page);
+    if (go) go.onclick = () => {
+      const len = +$("#ses-len", page).value;
+      if (!(len >= 10 && len <= 3600)) { toast("The length must be 10 to 3600 seconds."); return; }
+      startJob("session", { map: $("#ses-map", page).value, game_version: $("#ses-ver", page).value, length_s: len });
+    };
+  };
+  const onJob = j => {
+    if (!j || j.kind !== "session") return;
+    if (!FINISHED.includes(j.phase)) {
+      const len = (j.params && j.params.length_s) || inp.length_s;
+      const P = {
+        starting: [0, "", false, "Starting"], preparing: [0, "", false, "Getting the screen recorder ready"],
+        countdown: [data.countdown_s, "get ready", false, "Switch to the game"],
+        recording: [len, "left", true, "Recording"], saving: [0, "", false, "Saving the session"],
+      }[j.phase] || [0, "", false, j.phase];
+      const remaining = j.remaining_s || 0;
+      $("#ses-run", page).innerHTML = `<div class="runner">${countRing(remaining, P[0], P[1], P[2])}
+        <div><h3>${P[3]}${j.phase === "recording" ? ` · ${mmss(remaining)} left` : ""}</h3>
+        <p>${j.phase === "recording" ? "Nothing is shown here until the session ends." : esc(j.message)}</p>
+        ${["countdown", "recording"].includes(j.phase) ? `<button class="btn btn-ghost" id="ses-stop">${ICON.stop}Stop and keep it</button>
+          <button class="btn btn-danger" id="ses-x">Discard</button>` : ""}</div></div>`;
+      const st = $("#ses-stop", page); if (st) st.onclick = async () => { try { await post("session/stop"); } catch (e) { toast(`Couldn't stop: ${esc(e.message)}`, 7000); } };
+      const x = $("#ses-x", page); if (x) x.onclick = cancelJob;
+      return;
+    }
+    idle();
+    if (!takeResult(j)) return;
+    if (j.phase === "done") { location.hash = `#/sessions/${j.result.id}`; return; }
+    $("#ses-run", page).insertAdjacentHTML("beforeend", `<div class="callouts">${callout(j.phase === "error" ? "crit" : "info", esc(j.message))}</div>`);
+  };
+  const list = () => {
+    const rows = data.sessions;
+    $("#ses-list", page).innerHTML = rows.length ? `<table class="plain"><tr><th>When</th><th>Map</th><th class="n">Length</th>
+      <th class="n">Frames/s</th><th class="n">Missed</th><th class="n">Gaps &gt; 25 ms</th><th class="n">Reports/s</th><th>Status</th></tr>
+      ${rows.map(r => `<tr class="click" data-s="${r.id}"><td>${fmt.dt(r.created_at)}</td><td>${esc(r.map || "–")}${r.game_version ? ` <span class="small muted">· ${esc(r.game_version)}</span>` : ""}</td>
+        <td class="n">${mmss(r.length_s)}</td><td class="n">${r.capture_fps == null ? "–" : r.capture_fps.toFixed(1)}</td><td class="n">${r.missed_frames ?? "–"}</td>
+        <td class="n">${r.big_gaps ?? "–"}</td><td class="n">${fmt.hz(r.report_hz)}</td>
+        <td><span class="chip ${r.status}">${STATUS_TEXT[r.status] || esc(r.status)}</span>${r.recording ? "" : ` <span class="small muted">stills only</span>`}</td></tr>`).join("")}</table>`
+      : `<div class="chart-empty" style="height:110px">No sessions yet.</div>`;
+    $("#ses-list", page).onclick = ev => { const tr = ev.target.closest("[data-s]"); if (tr) location.hash = `#/sessions/${tr.dataset.s}`; };
+  };
+  idle();
+  list();
+  let lastState = S.status && S.status.state;
+  return {
+    mounted() { if (S.job && S.job.kind === "session") onJob(S.job); },
+    onJob,
+    onStatus(s) {
+      const was = lastState;
+      lastState = s.state;
+      if (was !== s.state && !jobRunning("session") && alive()) idle();   // controller came or went
+    },
+  };
+}
+
+async function viewSession(root, id) {
+  const s = (await api("session?id=" + id)).session;
+  const d = s.details, cap = d.capture || {}, ctl = d.controller || {};
+  setCrumbs(`<h1>Session</h1><span class="sub">${fmt.dt(s.created_at)} · ${esc(s.map || "no map name")}</span>`);
+  const exp = cap.expected_fps || 165;
+  const fpsOk = s.capture_fps != null && s.capture_fps >= 0.8 * exp;
+  root.innerHTML = `<div class="page">
+    <a class="back" href="#/sessions">← All sessions</a>
+    <section class="panel" style="margin-top:10px">
+      <div class="hero four">
+        <div class="stat"><div class="stat-label">Screen</div><div class="stat-value">${s.capture_fps == null ? "–" : s.capture_fps.toFixed(1)}<span class="stat-unit">frames/s</span></div>
+          <div class="stat-foot">${(s.frames || 0).toLocaleString()} frames · expected about ${exp} · <span class="${fpsOk ? "ok-ink" : "warn-ink"}">${fpsOk ? "good" : "low"}</span></div></div>
+        <div class="stat"><div class="stat-label">Missed / long gaps</div><div class="stat-value">${s.missed_frames ?? "–"}<span class="stat-unit">/ ${s.big_gaps ?? "–"}</span></div>
+          <div class="stat-foot">longest gap ${cap.gap_ms && cap.gap_ms.max != null ? cap.gap_ms.max + " ms" : "–"} · 99% under ${cap.gap_ms && cap.gap_ms.p99 != null ? cap.gap_ms.p99 + " ms" : "–"}</div></div>
+        <div class="stat"><div class="stat-label">Controller</div><div class="stat-value">${fmt.hz(s.report_hz)}<span class="stat-unit">reports/s</span></div>
+          <div class="stat-foot">${(s.reports || 0).toLocaleString()} reports · ${ctl.timing && ctl.timing.worst_gap_ms != null ? loggerFoot(ctl.timing) : ""}</div></div>
+        <div class="stat"><div class="stat-label">Length</div><div class="stat-value md">${mmss(s.length_s)}</div>
+          <div class="stat-foot">${STOPPED_TEXT[s.stopped_by] || esc(s.stopped_by || "")}</div></div>
+      </div>
+      <div class="callouts">
+        ${(d.warnings || []).map(w => callout(s.status === "incomplete" ? "warn" : "info", esc(w))).join("")
+          || callout("info", "<b>Clean recording:</b> no missed frames, no long gaps, no controller problems.")}
+        ${callout("info", `Screen and controller share one clock (${esc(d.clock || "QueryPerformanceCounter")}): frames reached the recorder ${cap.age_ms && cap.age_ms.median != null ? `about ${cap.age_ms.median} ms` : "–"} after Windows showed them${cap.cpu_pct != null ? `; the recorder used ${cap.cpu_pct}% of one CPU core` : ""}. ${esc(d.device || "")}${s.game_version ? ` · game ${esc(s.game_version)}` : ""}`)}
+      </div>
+    </section>
+    <section class="panel"><div class="panel-head"><h2>Timeline</h2><span class="hint">Both on the shared clock. Gaps above ${cap.big_gap_ms || 25} ms are the ones counted above.</span></div>
+      <div class="legend" style="margin-bottom:6px"><span><span class="key-line" style="background:var(--warn)"></span>Longest gap between frames (ms)</span></div>
+      <div class="chart" id="se-gap"></div>
+      <div class="legend" style="margin:14px 0 6px"><span><span class="key-line" style="background:var(--s-left)"></span>Left stick tilt (%)</span>
+        <span><span class="key-line" style="background:var(--s-right)"></span>Right stick tilt (%)</span></div>
+      <div class="chart" id="se-stick"></div></section>
+    <section class="panel"><div class="panel-head"><h2>Stills</h2><span class="hint">${s.crop_px}×${s.crop_px} px from the middle of the screen; kept after the raw frames are deleted.</span></div>
+      ${s.stills.length ? `<div class="stills">${s.stills.map(p => `<figure><img loading="lazy" alt="Frame at ${mmss(p.at_s)}" src="/api/session/${s.id}/still/${p.name}"><figcaption>${mmss(p.at_s)}</figcaption></figure>`).join("")}</div>`
+        : `<div class="chart-empty" style="height:80px">No stills.</div>`}</section>
+    <section class="panel"><div class="panel-head"><h2>Files</h2></div>
+      <p class="small muted">${s.recording ? `The raw frames are on disk in data/sessions/${esc(s.folder)} until the analysis uses them (Milestone 3), or newer sessions push them out.` : "The raw frames are deleted; the stills and all timings are kept."}</p>
+      ${s.recording ? `<button class="btn btn-ghost" id="se-delrec">Delete the raw frames</button>` : ""}
+      <button class="btn btn-danger" id="se-del">Delete this session</button></section></div>`;
+  const page = root.firstElementChild;
+  const tl = s.timeline, x = tl.t.map(t => s.created_at + t);
+  chart($("#se-gap", page), { height: 170, data: [x, tl.gap_ms], series: [{ label: "Gap", color: css("--warn"), width: 1.5 }],
+    yFmt: v => v + " ms", tip: (u, i) => tipRow(css("--warn"), "Longest gap", tl.gap_ms[i] == null ? "no frame" : tl.gap_ms[i] + " ms") + `<div class="small muted">${mmss(tl.t[i])} in</div>` });
+  chart($("#se-stick", page), { height: 170, data: [x, tl.left, tl.right], yRange: () => [0, 100],
+    series: [{ label: "Left", color: css("--s-left"), width: 1.5 }, { label: "Right", color: css("--s-right"), width: 1.5 }],
+    yFmt: v => v + "%", tip: (u, i) => tipRow(css("--s-left"), "Left", tl.left[i] + "%") + tipRow(css("--s-right"), "Right", tl.right[i] + "%") + `<div class="small muted">${mmss(tl.t[i])} in</div>` });
+  const act = async (path, done) => {
+    try { const r = await post(path); if (r.ok) done(); else toast(esc(r.message || "Couldn't do that.")); }
+    catch (e) { toast(esc(e.message), 7000); }
+  };
+  const dr = $("#se-delrec", page);
+  if (dr) dr.onclick = () => { if (confirm("Delete this session's raw frames? The stills and timings stay.")) act(`session/${s.id}/delete-recording`, () => route(true)); };
+  $("#se-del", page).onclick = () => { if (confirm("Delete this session completely? This can't be undone.")) act(`session/${s.id}/delete`, () => { location.hash = "#/sessions"; }); };
+  return {};
+}
+
 // ---------------------------------------------------------------- router
 function setCrumbs(html) { $("#crumbs").innerHTML = html; }
-const VIEWS = { devices: viewDevices, deadzone: viewDeadzone };
+const VIEWS = { sessions: viewSessions, devices: viewDevices, deadzone: viewDeadzone };
 function parseHash() {
   const [name, arg] = location.hash.replace(/^#\/?/, "").split("/");
-  return VIEWS[name] ? { name, arg } : { name: "devices" };
+  return VIEWS[name] ? { name, arg } : { name: "sessions" };
 }
 let routing = 0;
 async function route(soft = false) {

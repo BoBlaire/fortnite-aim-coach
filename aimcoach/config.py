@@ -28,10 +28,16 @@ DEFAULTS: dict = {
         "flick_s": 15,            # how long the flick phase lasts
     },
     "rate_test": {"duration_s": 5, "min_reports": 50},
-    # Used from Milestone 2 / 5 on; listed now so the file is complete.
-    "capture": {"crop_px": 480, "fps": 165, "delete_video_after_analysis": True, "keep_sample_frames": 12},
-    "hotkeys": {"start": "F9", "stop": "F10"},
-    "session": {"length_s": 120, "countdown_s": 3},
+    "capture": {
+        "crop_px": 480,           # square around the crosshair, read from the middle of the main monitor
+        "fps": 165,               # the frame rate to expect (your refresh rate / Fortnite's limit)
+        "big_gap_ms": 25.0,       # a gap between frames longer than this is reported
+        "keep_recordings": 3,     # raw frames of only the newest N sessions stay on disk (about 13 GB each)
+        "delete_video_after_analysis": True,   # from Milestone 3: delete raw frames once analysed
+        "keep_sample_frames": 12, # stills kept per session after the raw frames are gone
+    },
+    "hotkeys": {"start": "F9", "stop": "F10"},   # F1-F24; read only, the game still gets the key
+    "session": {"length_s": 120, "countdown_s": 3, "beeps": True},
 }
 
 
@@ -67,6 +73,10 @@ class Config:
         return self.data_dir / "aimcoach.db"
 
     @property
+    def sessions_dir(self) -> Path:
+        return self.data_dir / "sessions"
+
+    @property
     def log_dir(self) -> Path:
         return self.data_dir / "logs"
 
@@ -85,9 +95,11 @@ RANGES: dict = {
                  "margin_pct": (0, 20), "moved_abort_pct": (1, 100),
                  "flicks": (0, 30), "flick_s": (5, 60)},
     "rate_test": {"duration_s": (1, 60), "min_reports": (5, 10000)},
-    "capture": {"crop_px": (64, 2048), "fps": (1, 500), "keep_sample_frames": (0, 200)},
+    "capture": {"crop_px": (64, 1440), "fps": (1, 500), "big_gap_ms": (5, 1000), "keep_recordings": (0, 50),
+                "keep_sample_frames": (0, 200)},
     "session": {"length_s": (10, 3600), "countdown_s": (0, 30)},
 }
+HOTKEY_NAMES = tuple(f"F{i}" for i in range(1, 25))
 CHOICES: dict = {("dashboard", "open_in"): ("edge-app", "browser", "none")}
 
 
@@ -135,6 +147,12 @@ def _validate(raw: dict) -> None:
         if raw[section][key] not in allowed:
             raise ConfigError(f"{section}.{key} must be one of {', '.join(map(repr, allowed))} "
                               f"(got {raw[section][key]!r})")
+    keys = raw["hotkeys"]
+    for name in ("start", "stop"):
+        if keys[name] not in HOTKEY_NAMES:
+            raise ConfigError(f"hotkeys.{name} must be a function key F1-F24 (got {keys[name]!r})")
+    if keys["start"] == keys["stop"]:
+        raise ConfigError("hotkeys.start and hotkeys.stop must be different keys")
     dz = raw["deadzone"]
     if dz["moved_abort_pct"] <= dz["start_pct"] + dz["margin_pct"]:
         raise ConfigError("deadzone.moved_abort_pct must be above start_pct + margin_pct "

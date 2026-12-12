@@ -1,13 +1,15 @@
 """Local dashboard server (127.0.0.1 only): static files, a JSON API, a live stream
 of the controller state (Server-Sent Events) and the test jobs.
 
-It reads the controller (through the logger) and reads and writes only its own
-database (tests, device names). It never talks to Fortnite."""
+It reads the controller (through the logger) and, during a session, the screen (through
+the capture process), and writes only its own database and data folder. It never talks
+to Fortnite. While a session records, nothing live goes to the page (review F15)."""
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 import mimetypes
 import os
 import shutil
@@ -21,11 +23,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, db
+from . import __version__, db, sessions
+from . import capture as capture_pkg
 from .analysis import deadzone as dz
+from .capture import frames as frames_mod
+from .capture.manager import CaptureError, CaptureProcess
 from .analysis.rates import estimate_report_rate, moving_flags
 from .controller.manager import ControllerManager, Recorder
 from .controller.xinput import buttons_list
+from .hotkeys import HotkeyWatcher
 
 log = logging.getLogger("dashboard")
 WEB = Path(__file__).resolve().parent / "web"
@@ -57,6 +63,10 @@ class JobError(Exception):
     pass
 
 
+def cs_seconds(t_start: int, t_end: int) -> float:
+    return max(1e-9, (t_end - t_start) / 1e9)
+
+
 class App:
     def __init__(self, cfg, mgr: ControllerManager):
         self.cfg = cfg
@@ -65,6 +75,11 @@ class App:
         self._job_lock = threading.Lock()
         self.job: dict | None = None
         self._cancel = threading.Event()
+        self._stop_session = threading.Event()   # ends a session early and keeps it
+        self._stop_reason = "dashboard"
+        self.capture_factory = CaptureProcess      # tests swap in a fake screen
+        self.capture_available = capture_pkg.available
+        self.beeps = bool(cfg.raw["session"]["beeps"])
         # Open dashboard pages (each holds one /api/live stream), to tell when the window closed.
         self._clients_lock = threading.Lock()
         self._clients = 0
@@ -110,7 +125,10 @@ class App:
         s = self.mgr.snapshot()
         s.pop("latest", None)
         s["version"] = __version__
-        s["live_rate"] = self.mgr.live_rate() if s["state"] == "connected" else None
+        s["in_session"] = self.in_session()
+        s["live_rate"] = self.mgr.live_rate() if s["state"] == "connected" and not s["in_session"] else None
+        if s["in_session"]:
+            s["stats"] = {}   # review F15: nothing live while a session records
         s["latest_deadzone"] = None
         if s["device"]:
             s["latest_deadzone"] = db.latest_deadzone(self.conn(), s["device"]["device_id"])
@@ -136,19 +154,37 @@ class App:
         return {"job": j}
 
     # -- jobs -------------------------------------------------------------------------
-    def start_job(self, kind: str) -> dict:
-        runner = {"deadzone": self._deadzone_job, "rate": self._rate_job}.get(kind)
+    def in_session(self) -> bool:
+        with self._job_lock:
+            return bool(self.job and self.job["kind"] == "session"
+                        and self.job["phase"] not in ("done", "error", "cancelled"))
+
+    def start_job(self, kind: str, body: dict | None = None) -> dict:
+        runner = {"deadzone": self._deadzone_job, "rate": self._rate_job, "session": self._session_job}.get(kind)
         if runner is None:
             return {"ok": False, "message": "Unknown test."}
+        params = None
+        if kind == "session":
+            params = self._session_params(body or {})
+            ok, msg = self.capture_available()
+            if not ok:
+                return {"ok": False, "message": msg}
+            short = sessions.check_space(self.cfg.sessions_dir, params["length_s"],
+                                         self.cfg.raw["capture"]["fps"], self.cfg.raw["capture"]["crop_px"])
+            if short:
+                return {"ok": False, "message": short}
         with self._job_lock:
             if self.job and self.job["phase"] not in ("done", "error", "cancelled"):
-                return {"ok": False, "message": "A test is already running."}
+                busy = "A session is already running." if self.job["kind"] == "session" else "A test is already running."
+                return {"ok": False, "message": busy}
             if self.mgr.state != "connected":
                 return {"ok": False, "message": self.mgr.message or "No controller connected."}
             self._cancel.clear()
+            self._stop_session.clear()
             self.job = {"id": uuid.uuid4().hex[:8], "kind": kind, "phase": "starting", "phase_ends": None,
-                        "result": None, "message": "", "started": time.time()}
-        threading.Thread(target=self._run_job, args=(runner,), name=f"job-{kind}", daemon=True).start()
+                        "result": None, "message": "", "started": time.time(), "params": params}
+        args = (runner,) if params is None else (lambda: runner(params),)
+        threading.Thread(target=self._run_job, args=args, name=f"job-{kind}", daemon=True).start()
         return {"ok": True, "job": self.job}
 
     def cancel_job(self) -> dict:
@@ -172,12 +208,14 @@ class App:
         except JobError as e:
             with self._job_lock:
                 cancelled = str(e) == "cancelled"
+                what = "Session" if self.job["kind"] == "session" else "Test"
                 self.job.update(phase="cancelled" if cancelled else "error", phase_ends=None,
-                                message="Test cancelled. Nothing was saved." if cancelled else str(e))
+                                message=f"{what} cancelled. Nothing was saved." if cancelled else str(e))
         except Exception as e:  # noqa: BLE001 - shown on the page and logged
             log.exception("test failed")
             with self._job_lock:
-                self.job.update(phase="error", phase_ends=None, message=f"The test failed: {e}")
+                what = "session" if self.job["kind"] == "session" else "test"
+                self.job.update(phase="error", phase_ends=None, message=f"The {what} failed: {e}")
         finally:
             self.close_conn()
 
@@ -239,6 +277,199 @@ class App:
         r["id"] = db.save_rate(self.conn(), device["device_id"], device.get("connection") or "unknown", r)
         return r
 
+    # -- sessions (Milestone 2) ------------------------------------------------------------
+    def _session_params(self, body: dict) -> dict:
+        last = db.last_session_inputs(self.conn())
+        def text(key, limit=80):
+            v = body.get(key, last.get(key) or "")
+            if not isinstance(v, str):
+                raise HTTPError(400, f"{key} must be text.")
+            return v.strip()[:limit]
+        length = body.get("length_s", last.get("planned_s") or self.cfg.raw["session"]["length_s"])
+        if isinstance(length, bool) or not isinstance(length, (int, float)) or not 10 <= length <= 3600:
+            raise HTTPError(400, "The length must be between 10 and 3600 seconds.")
+        return {"map": text("map"), "game_version": text("game_version", 40), "length_s": float(length)}
+
+    def session_inputs(self) -> dict:
+        last = db.last_session_inputs(self.conn())
+        return {"map": last.get("map") or "", "game_version": last.get("game_version") or "",
+                "length_s": last.get("planned_s") or self.cfg.raw["session"]["length_s"]}
+
+    def stop_session(self, reason: str = "dashboard") -> dict:
+        """End the running session early and keep it (cancel_job throws it away)."""
+        if not self.in_session():
+            return {"ok": False, "message": "No session is running."}
+        with self._job_lock:
+            phase = self.job["phase"]
+        if phase in ("starting", "preparing", "countdown"):
+            self._cancel.set()          # nothing recorded yet: stopping means not starting
+        else:
+            self._stop_reason = reason
+            self._stop_session.set()
+        return {"ok": True}
+
+    def hotkey_start(self) -> None:
+        if self.in_session():
+            return
+        r = self.start_job("session", {})
+        if not r.get("ok"):
+            log.warning("hotkey start refused: %s", r.get("message"))
+            sessions.beep("error", self.beeps)
+
+    def hotkey_stop(self) -> None:
+        if self.in_session():
+            self.stop_session("hotkey")
+
+    def _session_job(self, p: dict) -> dict:
+        cap_cfg, ses_cfg = self.cfg.raw["capture"], self.cfg.raw["session"]
+        crop = int(cap_cfg["crop_px"])
+        device = self.mgr.device
+        if self.mgr.state != "connected" or not device:
+            raise JobError("The controller isn't connected.")
+        folder = sessions.new_folder(self.cfg.sessions_dir)
+        cap = self.capture_factory(folder, crop)
+        try:
+            self._phase("preparing", None, "Getting the screen recorder ready.")
+            try:
+                screen = cap.open()
+            except CaptureError as e:
+                raise JobError(str(e)) from None
+            self._wait(0)
+            n = int(ses_cfg["countdown_s"])
+            for i in range(n, 0, -1):
+                self._phase("countdown", i, "Switch to the game.")
+                sessions.beep("count", self.beeps)
+                self._wait(1)
+            rec = Recorder(self.mgr)
+            rec.start()
+            cap.start()
+            created = time.time()
+            sessions.beep("go", self.beeps)
+            self._phase("recording", p["length_s"], "Recording.")
+            stopped_by = "time"
+            ends = time.monotonic() + p["length_s"]
+            while time.monotonic() < ends:
+                if self._cancel.wait(0.05):
+                    rec.stop()
+                    cap.stop()
+                    raise JobError("cancelled")
+                if self._stop_session.is_set():
+                    stopped_by = self._stop_reason
+                    break
+                if rec.dropped or self.mgr.state != "connected":
+                    stopped_by = "controller"
+                    break
+                if cap.error:
+                    stopped_by = "capture"
+                    break
+            cap.signal_stop()
+            samples = rec.stop()
+            t_start, t_end = rec.t_start, rec.t_end
+            summary = cap.stop()
+            sessions.beep("end", self.beeps)
+            self._phase("saving", None, "Saving the session.")
+            return self._save_session(p, device, folder, screen, cap, summary, samples, t_start, t_end,
+                                      created, stopped_by, rec.dropped, crop)
+        except BaseException:
+            cap.kill()
+            if folder.name not in db.session_folders(self.conn()):   # never saved: leave nothing behind
+                sessions.delete_folder(self.cfg.sessions_dir, folder.name)
+            raise
+
+    def _save_session(self, p, device, folder, screen, cap, summary, samples, t_start, t_end, created,
+                      stopped_by, dropped, crop) -> dict:
+        cap_cfg = self.cfg.raw["capture"]
+        idx_path = folder / "frames.idx"
+        records = frames_mod.trim_after(frames_mod.unpack(idx_path.read_bytes()) if idx_path.exists() else [], t_end)
+        cs = frames_mod.summarise(records, t_start, t_end, float(cap_cfg["fps"]), float(cap_cfg["big_gap_ms"]))
+        ctl = self.cfg.raw["controller"]
+        cc = sessions.controller_summary(samples, t_start, t_end, self.mgr.timing_between(t_start, t_end),
+                                         ctl["idle_gap_ms"], self.mgr.stats.get("poll_hz") or ctl["poll_hz"])
+        warnings = frames_mod.capture_warnings(cs)
+        interruptions = list((summary or {}).get("warnings") or cap.warnings)
+        if interruptions:
+            times = ", ".join(frames_mod.mmss((w["t_ns"] - t_start) / 1e9) for w in interruptions[:5])
+            warnings.append(f"Windows interrupted screen reading {len(interruptions)} time"
+                            f"{'s' if len(interruptions) > 1 else ''} (at {times}); it reconnected by itself. "
+                            "Alt-tabbing in or out of exclusive Fullscreen does this; Windowed Fullscreen avoids it.")
+        if stopped_by == "capture":
+            warnings.insert(0, f"{cap.error} The recording stopped there.")
+        warnings += sessions.controller_warnings(cc, dropped)
+        incomplete = stopped_by in ("controller", "capture") or not records
+        status = "incomplete" if incomplete else ("warnings" if warnings else "ok")
+        stills = sessions.make_stills(folder, len(records), crop, int(cap_cfg["keep_sample_frames"]))
+        details = {"capture": {**cs, "pointer_only": (summary or {}).get("pointer_only"),
+                               "cpu_pct": round(100 * summary["cpu_s"] / cs_seconds(t_start, t_end), 1)
+                               if summary and summary.get("cpu_s") is not None else None,
+                               "grab_ms": (summary or {}).get("grab_ms"),
+                               "interruptions": interruptions,
+                               "monitor": [screen.get("width"), screen.get("height")],
+                               "refresh_hz": screen.get("refresh_hz"), "region": screen.get("region")},
+                   "controller": cc, "warnings": warnings, "stills": stills,
+                   "device": device.get("display") or device["name"], "clock": "QueryPerformanceCounter"}
+        row = {"device_id": device["device_id"], "created_at": created, "folder": folder.name,
+               "map": p["map"], "game_version": p["game_version"], "planned_s": p["length_s"],
+               "length_s": round((t_end - t_start) / 1e9, 2), "status": status, "stopped_by": stopped_by,
+               "crop_px": crop, "frames": cs["frames"], "capture_fps": cs["fps"], "missed_frames": cs["missed"],
+               "big_gaps": cs["big_gap_count"], "max_gap_ms": cs["gap_ms"]["max"],
+               "reports": cc["reports"], "report_hz": cc["report_hz"]}
+        sid = db.save_session(self.conn(), row, details, t_start, sessions.pack_samples(samples),
+                              frames_mod.pack(records))
+        if idx_path.exists():
+            idx_path.unlink()       # the frame times are in the database now
+        sessions.prune_recordings(self.conn(), self.cfg.sessions_dir, int(cap_cfg["keep_recordings"]))
+        return {"id": sid, "status": status, "warnings": warnings, "frames": cs["frames"], "fps": cs["fps"]}
+
+    def sessions_list(self, q) -> dict:
+        ok, msg = self.capture_available()
+        return {"sessions": db.list_sessions(self.conn()), "inputs": self.session_inputs(),
+                "capture": {"ok": ok, "message": msg}, "hotkeys": self.cfg.raw["hotkeys"],
+                "keep_recordings": self.cfg.raw["capture"]["keep_recordings"],
+                "countdown_s": self.cfg.raw["session"]["countdown_s"]}
+
+    def session_detail(self, q) -> dict:
+        raw = q.get("id", [""])[0]
+        if not raw.isdigit():
+            raise HTTPError(400, "Bad session id.")
+        s = db.get_session(self.conn(), int(raw), with_data=True)
+        if s is None:
+            raise HTTPError(404, "No such session.")
+        data = s.pop("data") or {}
+        samples = sessions.unpack_samples(data.get("samples") or b"")
+        records = frames_mod.unpack(data.get("frames") or b"")
+        t0 = data.get("t_start_ns") or 0
+        s["timeline"] = sessions.timeline(samples, records, t0, t0 + int(s["length_s"] * 1e9))
+        s["stills"] = []
+        for name in sessions.stills_of(self.cfg.sessions_dir / s["folder"]):
+            i = int(name[:6])
+            at = (records[i][0] - t0) / 1e9 if i < len(records) else None
+            s["stills"].append({"name": name, "at_s": None if at is None else round(max(0.0, at), 2)})
+        return {"session": s}
+
+    def delete_session(self, session_id: int) -> dict:
+        folder = db.delete_session(self.conn(), session_id)
+        if folder is None:
+            raise HTTPError(404, "No such session.")
+        sessions.delete_folder(self.cfg.sessions_dir, folder)
+        return {"ok": True}
+
+    def delete_recording(self, session_id: int) -> dict:
+        s = db.get_session(self.conn(), session_id)
+        if s is None:
+            raise HTTPError(404, "No such session.")
+        sessions.delete_recording(self.cfg.sessions_dir, s["folder"])
+        db.set_recording_gone(self.conn(), session_id)
+        return {"ok": True}
+
+    def still_path(self, session_id: int, name: str) -> Path | None:
+        if not re.fullmatch(r"\d{6}\.png", name):
+            return None
+        s = db.get_session(self.conn(), session_id)
+        if s is None:
+            return None
+        path = self.cfg.sessions_dir / s["folder"] / "stills" / name
+        return path if path.is_file() else None
+
     # -- writes -----------------------------------------------------------------------
     def set_slot(self, body: dict) -> dict:
         with self._job_lock:
@@ -262,7 +493,8 @@ def _live_frame(latest) -> dict | None:
 
 
 def make_handler(app: App):
-    gets = {"status": app.status, "devices": app.devices, "deadzone": app.deadzone_history, "job": app.job_state}
+    gets = {"status": app.status, "devices": app.devices, "deadzone": app.deadzone_history, "job": app.job_state,
+            "sessions": app.sessions_list, "session": app.session_detail}
     allowed = {"localhost", "127.0.0.1", "::1"}
 
     class Handler(BaseHTTPRequestHandler):
@@ -313,6 +545,11 @@ def make_handler(app: App):
                         return self._live()
                     if len(parts) == 2 and parts[1] in gets:
                         return self._json(gets[parts[1]](parse_qs(u.query)))
+                    if len(parts) == 5 and parts[1] == "session" and parts[3] == "still" and parts[2].isdigit():
+                        path = app.still_path(int(parts[2]), parts[4])
+                        if path is None:
+                            return self._send(404, b"not found", "text/plain")
+                        return self._send(200, path.read_bytes(), "image/png", cache=True)
                     return self._json({"error": "not found"}, 404)
                 return self._static(u.path)
             except (BrokenPipeError, ConnectionResetError):
@@ -354,7 +591,16 @@ def make_handler(app: App):
                 if len(parts) == 3 and parts[:2] == ["api", "job"]:
                     if parts[2] == "cancel":
                         return self._json(app.cancel_job())
-                    return self._json(app.start_job(parts[2]))
+                    return self._json(app.start_job(parts[2], body))
+                if parts == ["api", "session", "stop"]:
+                    return self._json(app.stop_session("dashboard"))
+                if len(parts) == 4 and parts[:2] == ["api", "session"] and parts[3] in ("delete", "delete-recording"):
+                    if not parts[2].isdigit():
+                        raise HTTPError(400, "Bad session id.")
+                    sid = int(parts[2])
+                    if app.in_session():
+                        raise HTTPError(409, "Wait for the session to finish.")
+                    return self._json(app.delete_session(sid) if parts[3] == "delete" else app.delete_recording(sid))
                 if parts == ["api", "slot"]:
                     return self._json(app.set_slot(body))
                 if len(parts) == 4 and parts[:2] == ["api", "device"] and parts[3] == "label":
@@ -399,6 +645,9 @@ def make_handler(app: App):
             try:
                 while not getattr(self.server, "closing", False):
                     latest = app.mgr.latest
+                    in_session = app.in_session()
+                    if in_session:
+                        latest = None      # review F15: no stick values while a session records
                     if latest is not None and latest[0] != last_t:
                         last_t = latest[0]
                         self.wfile.write(b"event: state\ndata: " + json.dumps(_live_frame(latest)).encode() + b"\n\n")
@@ -408,8 +657,10 @@ def make_handler(app: App):
                         snap = app.mgr.snapshot()
                         st = {"state": snap["state"], "message": snap["message"], "stats": snap["stats"],
                               "device": snap["device"], "slots": snap["slots"], "slot_mode": snap["slot_mode"],
-                              "pinned": snap["pinned"],
+                              "pinned": snap["pinned"], "in_session": in_session,
                               "rate": app.mgr.live_rate() if snap["state"] == "connected" else None}
+                        if in_session:
+                            st.update(stats={}, rate=None)
                         self.wfile.write(b"event: status\ndata: " + json.dumps(st, default=str).encode() + b"\n\n")
                     self.wfile.flush()
                     time.sleep(period)
@@ -481,9 +732,14 @@ def serve(cfg, open_window_flag: bool = True, port: int | None = None) -> int:
     mgr = ControllerManager(cfg)
     mgr.start()
     app = App(cfg, mgr)
+    sessions.cleanup_orphans(app.conn(), cfg.sessions_dir)
+    keys = cfg.raw["hotkeys"]
+    hotkeys = HotkeyWatcher({keys["start"]: app.hotkey_start, keys["stop"]: app.hotkey_stop})
+    hotkeys.start()
     httpd = ThreadingHTTPServer((host, port), make_handler(app))
     httpd.daemon_threads = True
-    print(f"Aim coach dashboard at {url}  (Ctrl+C to stop)", flush=True)
+    print(f"Aim coach dashboard at {url}  (Ctrl+C to stop; {keys['start']} starts a session, "
+          f"{keys['stop']} stops it)", flush=True)
     proc = open_window(cfg, url) if open_window_flag else None
     if proc is not None:
         # Stop when the dashboard window has been closed for a few seconds. Watching Edge's
@@ -504,6 +760,13 @@ def serve(cfg, open_window_flag: bool = True, port: int | None = None) -> int:
         pass
     finally:
         httpd.closing = True
+        hotkeys.stop()
+        if app.in_session():
+            app.cancel_job()
+            for _ in range(50):
+                if not app.in_session():
+                    break
+                time.sleep(0.1)
         httpd.server_close()
         mgr.stop()
     return 0

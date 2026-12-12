@@ -1,9 +1,12 @@
 @echo off
 rem Fortnite Aim Coach: run "aim <command>" from this folder (e.g. .\aim serve)
-rem Finds Python 3.11 or newer even when it is not on PATH: the usual 3.13 install
-rem folder first, then the py launcher asking for 3.13, 3.12 and 3.11 by name.
+rem Finds Python 3.11 or newer even when it is not on PATH: .venv, then the usual 3.13
+rem install folder, then the py launcher asking for 3.13, 3.12 and 3.11 by name.
 rem Never plain "python" (that can be the Microsoft Store stub) or "py -3" (any 3.x).
 cd /d "%~dp0"
+rem The project's own environment first: it has the screen-capture packages (README "Capture test").
+set "PYEXE=%~dp0.venv\Scripts\python.exe"
+if exist "%PYEXE%" goto run
 set "PYEXE=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
 if exist "%PYEXE%" goto run
 set "PYLAUNCHER="

@@ -1,10 +1,10 @@
-# Milestone 1 needs only Python 3.11+ (3.13 tested) and its standard library:
+# The app needs Python 3.11+ (3.13 tested) and its standard library:
 # ctypes (XInput), multiprocessing, sqlite3, tomllib, http.server, unittest.
-# The app needs nothing from pip. Later milestones add packages, each one only
-# after the owner says yes to it.
+# Packages are added only after the owner says yes to each one.
 #
-# The capture test (tools/capture_spike.py) uses these, approved 2026-12-12,
-# installed in the project's own .venv (see README "Capture test"):
+# Sessions (Milestone 2) and the capture test use these, approved 2026-12-12,
+# installed in the project's own .venv (see README "Setup"); aim.cmd uses .venv
+# first. Without them everything but sessions works:
 #   dxcam==0.3.0      MIT, by ra1nty: screen reading (DXGI Desktop Duplication)
 #   numpy==2.5.5      BSD-3-Clause: needed by dxcam
 #   comtypes==1.5.0   MIT: needed by dxcam
