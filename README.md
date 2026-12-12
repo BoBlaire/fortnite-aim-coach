@@ -1,0 +1,133 @@
+# Fortnite Aim Coach
+
+A passive coach for controller aim in Fortnite Creative aim maps. It reads your
+controller (and, from Milestone 2, a small crop of your screen) while you play,
+then scores your aim afterwards and suggests settings changes.
+
+**Status: Milestone 1 of 6** (controller logger, live stick view, report-rate
+test, deadzone test).
+
+## What it never does
+
+- It only **reads** the controller (XInput `Get` calls). It never sends inputs,
+  emulates or remaps a controller, and has no virtual-device or macro code.
+- It never touches Fortnite: no process access, no memory reads, no injection,
+  no overlay, no files in Fortnite's folders.
+- Feedback only appears in the dashboard after a test or session, never in game.
+- The dashboard listens on `127.0.0.1` only (the app refuses to start with any
+  other address in `config.toml`) and nothing is uploaded.
+- It runs only when you start it. No auto-start, no background service.
+
+## Setup
+
+Python 3.11+ (3.13 tested). Milestone 1 needs **no packages**: everything is
+Python's standard library. The chart library (uPlot, MIT) is a vendored file
+in `aimcoach/web/vendor/`.
+
+## Run it (from VS Code's terminal in this folder)
+
+```powershell
+.\aim serve
+```
+
+Opens the dashboard in its own window at http://127.0.0.1:8788/. Closing the
+window or pressing Ctrl+C in the terminal stops everything.
+
+```powershell
+.\aim probe 30
+```
+
+Terminal-only check for 30 seconds: detected controller, raw stick values,
+report rate and logger rate.
+
+```powershell
+py -3 -X utf8 -m unittest discover -s tests -v
+```
+
+Runs the unit tests. The same three commands are VS Code tasks (Terminal → Run
+Task → "Aim: …") and debug configurations.
+
+## How it works
+
+### Controller logger
+
+A separate process (`aimcoach/controller/logger.py`) reads XInput 1000 times a
+second (`controller.poll_hz`). Separate so that screen capture and analysis in
+the main process can never delay a read. Each time the pad's packet number
+changes (a new report), it stores one sample: time, buttons, triggers and both
+sticks as raw values (-32768..32767, no deadzone applied).
+
+Timestamps come from `time.perf_counter_ns()` (Windows QueryPerformanceCounter),
+which every process on the PC shares, so screen frames in Milestone 2 line up
+with controller samples. A sample's time is when the logger saw the change: at
+most one poll (1 ms) after the pad sent it.
+
+The logger also reports its own achieved read rate and any stalls (gaps between
+reads longer than `controller.stall_warn_ms`). If the controller disappears it
+reports a disconnect and looks for it again every second.
+
+### Report rate ("polling rate")
+
+XInput only delivers a new packet when something changes, so a resting pad sends
+nothing. The rate is measured while the sticks move: gaps longer than
+`idle_gap_ms` (40 ms) are ignored, and
+
+```
+rate = 1 / median(gap between reports)
+```
+
+"Fastest" uses the 10th-percentile gap. A pad faster than half the logger's
+rate is shown as "at least". Bluetooth Xbox pads usually come out around
+125–130 Hz. USB is usually faster.
+
+### Deadzone test
+
+1. Press Start and put the controller down. After a 3 s countdown, 10 s of
+   resting values are recorded.
+2. Each value counts for as long as it lasted (XInput reports changes only), so
+   averages are time-weighted.
+3. Per stick, in % of full tilt:
+   - **largest resting movement**: the biggest distance from centre,
+     `sqrt(x² + y²)`, at any moment
+   - **rests at**: time-weighted mean x and y
+   - **wobble**: RMS distance from that mean
+4. Recommended deadzone = `max(5, ceil(largest resting movement + 1))` %.
+   It starts at 5% and only goes higher when the stick drifts. Margin and floor
+   are in `config.toml` (`[deadzone]`).
+5. If a stick moved more than 25% the test is marked "moved" and not saved.
+   If the controller disconnects mid-test, nothing is saved.
+
+Results are saved per controller with the date, so the Drift history chart
+shows if a stick gets worse over time. Give each controller a name on the
+Devices page.
+
+## Folder layout
+
+```
+aim.cmd                 launcher (finds Python, runs "py -m aimcoach")
+config.toml             all thresholds, rates, sizes and hotkeys
+aimcoach/
+  __main__.py           command line: serve, probe
+  config.py             defaults + config.toml, with the 127.0.0.1 check
+  db.py                 SQLite schema (numbered migrations) and queries
+  server.py             dashboard server, live stream, test jobs
+  controller/
+    xinput.py           read-only XInput bindings (ctypes)
+    logger.py           the logger process
+    manager.py          main-process side: latest state, history, recorders
+  analysis/
+    deadzone.py         deadzone test maths
+    rates.py            report-rate maths
+  web/                  dashboard (HTML, CSS, JS, vendored uPlot)
+tests/                  unit tests
+data/                   database and logs (created on first run, not in git)
+```
+
+## Milestones
+
+1. ✅ Controller logger + deadzone test
+2. Screen capture (DXGI) + timestamp sync
+3. Target calibration + detection
+4. Metrics + scoring (unit-tested with synthetic flicks)
+5. Full dashboard: sessions, profiles, runs
+6. Suggestions + A/B testing

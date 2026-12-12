@@ -1,0 +1,501 @@
+/* Aim Coach dashboard. Plain JS + uPlot, served by aimcoach/server.py.
+   Helpers, chart and router follow the Roblox CCU tracker's dashboard. */
+"use strict";
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const FULL = 32767;
+
+const fmt = {
+  pct: (x, d = 1) => x == null ? "–" : Number(x).toFixed(d) + "%",
+  hz: x => x == null ? "–" : Math.round(x).toLocaleString("en-US"),
+  dt: ts => ts ? new Date(ts * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–",
+  date: ts => ts ? new Date(ts * 1000).toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" }) : "–",
+  ago(ts) {
+    if (!ts) return "never";
+    const s = Date.now() / 1000 - ts;
+    if (s < 45) return "just now";
+    if (s < 3600) return Math.round(s / 60) + " min ago";
+    if (s < 172800) return (s / 3600).toFixed(s < 36000 ? 1 : 0) + " h ago";
+    return Math.round(s / 86400) + " days ago";
+  },
+  ids: d => d && d.vid != null ? `VID ${d.vid.toString(16).toUpperCase().padStart(4, "0")} · PID ${d.pid.toString(16).toUpperCase().padStart(4, "0")}` : "ids unknown",
+};
+const cap = s => s ? s[0].toUpperCase() + s.slice(1) : "";
+
+const ICON = {
+  info: '<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5"/><path d="M10 9v5"/><circle cx="10" cy="6.4" r=".5"/></svg>',
+  warn: '<svg viewBox="0 0 20 20"><path d="M10 3l7.5 13h-15z"/><path d="M10 8.5v3.5"/><circle cx="10" cy="14.2" r=".5"/></svg>',
+  crit: '<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5"/><path d="M7.5 7.5l5 5M12.5 7.5l-5 5"/></svg>',
+  play: '<svg viewBox="0 0 20 20"><path d="M7 5l8 5-8 5z"/></svg>',
+  stop: '<svg viewBox="0 0 20 20"><rect x="6" y="6" width="8" height="8" rx="1.5"/></svg>',
+  pulse: '<svg viewBox="0 0 20 20"><path d="M2 10h4l2-5 4 10 2-5h4"/></svg>',
+};
+
+const S = { charts: [], current: null, status: null, live: null, trail: { l: [], r: [] }, zoom: 1 };
+
+// ---------------------------------------------------------------- network
+async function api(path) {
+  const r = await fetch("/api/" + path, { cache: "no-store" });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error || r.statusText);
+  return body;
+}
+async function post(path, body = {}) {
+  const r = await fetch("/api/" + path, { method: "POST", headers: { "X-Aim": "1", "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(out.error || r.statusText);
+  return out;
+}
+
+// ---------------------------------------------------------------- toasts, tooltip, callouts
+function toast(html, ms = 4200) {
+  const t = document.createElement("div");
+  t.className = "toast";
+  t.innerHTML = html;
+  $("#toasts").appendChild(t);
+  setTimeout(() => { t.classList.add("out"); setTimeout(() => t.remove(), 250); }, ms);
+}
+function showTip(html, x, y) {
+  const t = $("#tooltip");
+  t.innerHTML = html;
+  t.classList.add("show");
+  const w = t.offsetWidth, h = t.offsetHeight;
+  let left = x + 16, top = y - h / 2;
+  if (left + w > innerWidth - 8) left = x - w - 16;
+  t.style.left = left + "px";
+  t.style.top = Math.max(8, Math.min(innerHeight - h - 8, top)) + "px";
+}
+function hideTip() { $("#tooltip").classList.remove("show"); }
+const callout = (kind, html) => `<div class="callout ${kind}">${ICON[kind] || ICON.info}<div>${html}</div></div>`;
+const tipRow = (color, label, value) =>
+  `<div class="tt-row"><span class="tt-k"><span class="key-line" style="background:${color}"></span>${label}</span><b>${value}</b></div>`;
+
+// ---------------------------------------------------------------- chart (uPlot)
+function chart(el, cfg) {
+  const font = '12px "Segoe UI", system-ui, sans-serif';
+  const ink3 = css("--ink-3");
+  const few = (cfg.data[0] || []).length < 30;
+  const opts = {
+    width: el.clientWidth || 640, height: cfg.height || 260, padding: [14, 8, 0, 4],
+    legend: { show: false },
+    cursor: { y: false, drag: { x: false, y: false, setScale: false },
+      points: { size: 9, width: 2, fill: () => css("--panel"), stroke: (u, i) => u.series[i].stroke() } },
+    scales: { x: { time: true }, y: { range: cfg.yRange || ((u, min, max) => [0, Math.max(1, max * 1.2)]) } },
+    axes: [
+      { stroke: ink3, font, grid: { show: false }, ticks: { stroke: css("--axis"), width: 1, size: 5 }, space: 70 },
+      { stroke: ink3, font, size: 52, gap: 8, grid: { stroke: css("--grid"), width: 1 }, ticks: { show: false },
+        values: (u, v) => v.map(cfg.yFmt || (x => x)) },
+    ],
+    series: [{}, ...cfg.series.map(s => ({ label: s.label, stroke: s.color, width: s.width || 2, dash: s.dash,
+      points: { show: few, size: 7, fill: s.color }, spanGaps: true }))],
+    hooks: { setCursor: [u => {
+      const i = u.cursor.idx;
+      if (i == null || u.cursor.left == null || u.cursor.left < 0) return hideTip();
+      const r = u.over.getBoundingClientRect();
+      showTip(`<div class="tt-time">${fmt.dt(u.data[0][i])}</div>${cfg.tip(u, i)}`, r.left + u.valToPos(u.data[0][i], "x"), r.top + u.cursor.top);
+    }] },
+  };
+  const u = new uPlot(opts, cfg.data, el);
+  u.over.addEventListener("mouseleave", hideTip);
+  const ro = new ResizeObserver(() => { const w = el.clientWidth; if (w && Math.abs(w - u.width) > 1) u.setSize({ width: w, height: opts.height }); });
+  ro.observe(el);
+  S.charts.push({ u, ro });
+  return u;
+}
+
+// ---------------------------------------------------------------- canvas drawing
+function fitCanvas(c) {
+  const dpr = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+  const g = c.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return [g, w, h];
+}
+/* One stick: outer circle = full deflection (or 1/zoom of it), dashed ring = deadzone,
+   trail = the last ~0.4 s, dot = now. XInput's +y is up, the canvas's is down. */
+function drawStick(c, x, y, trail, dzPct, color, zoom) {
+  const [g, w, h] = fitCanvas(c);
+  const R = Math.min(w, h) / 2 - 6, cx = w / 2, cy = h / 2;
+  const P = v => (v / FULL) * zoom * R;
+  g.clearRect(0, 0, w, h);
+  g.fillStyle = css("--well");
+  g.beginPath(); g.arc(cx, cy, R, 0, Math.PI * 2); g.fill();
+  g.strokeStyle = css("--line-2"); g.lineWidth = 1;
+  for (const f of [0.25, 0.5, 0.75]) { g.beginPath(); g.arc(cx, cy, R * f, 0, Math.PI * 2); g.stroke(); }
+  g.beginPath(); g.moveTo(cx - R, cy); g.lineTo(cx + R, cy); g.moveTo(cx, cy - R); g.lineTo(cx, cy + R); g.stroke();
+  if (dzPct) {
+    const r = Math.min(R, (dzPct / 100) * zoom * R);
+    g.save(); g.setLineDash([4, 4]); g.strokeStyle = css("--warn"); g.lineWidth = 1.5;
+    g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2); g.stroke(); g.restore();
+  }
+  g.save(); g.beginPath(); g.arc(cx, cy, R, 0, Math.PI * 2); g.clip();
+  if (trail.length > 1) {
+    g.lineCap = "round"; g.lineJoin = "round";
+    for (let i = 1; i < trail.length; i++) {
+      g.strokeStyle = color; g.globalAlpha = 0.08 + 0.6 * (i / trail.length); g.lineWidth = 2.5;
+      g.beginPath(); g.moveTo(cx + P(trail[i - 1][0]), cy - P(trail[i - 1][1])); g.lineTo(cx + P(trail[i][0]), cy - P(trail[i][1])); g.stroke();
+    }
+    g.globalAlpha = 1;
+  }
+  if (x != null) {
+    const px = cx + P(x), py = cy - P(y);
+    g.fillStyle = color; g.beginPath(); g.arc(px, py, 7, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = css("--panel"); g.lineWidth = 2; g.stroke();
+  }
+  g.restore();
+  g.strokeStyle = css("--line-2"); g.lineWidth = 1.5; g.beginPath(); g.arc(cx, cy, R, 0, Math.PI * 2); g.stroke();
+  if (zoom > 1) { g.fillStyle = css("--ink-3"); g.font = '11px "Segoe UI", system-ui'; g.fillText(`edge = ${(100 / zoom).toFixed(0)}%`, 8, h - 8); }
+}
+/* Deadzone result: every resting position as a dot, the recommended deadzone as a dashed ring. */
+function drawScatter(c, pts, recPct, color) {
+  const [g, w, h] = fitCanvas(c);
+  const span = Math.max(recPct * 1.25, 3);              // % shown from the centre to the edge
+  const R = Math.min(w, h) / 2 - 4, cx = w / 2, cy = h / 2, k = R / span;
+  g.clearRect(0, 0, w, h);
+  g.fillStyle = css("--well"); g.beginPath(); g.arc(cx, cy, R, 0, Math.PI * 2); g.fill();
+  g.strokeStyle = css("--line-2"); g.lineWidth = 1;
+  g.beginPath(); g.moveTo(cx - R, cy); g.lineTo(cx + R, cy); g.moveTo(cx, cy - R); g.lineTo(cx, cy + R); g.stroke();
+  g.save(); g.setLineDash([4, 4]); g.strokeStyle = css("--warn"); g.lineWidth = 1.5;
+  g.beginPath(); g.arc(cx, cy, recPct * k, 0, Math.PI * 2); g.stroke(); g.restore();
+  g.fillStyle = color; g.globalAlpha = 0.7;
+  for (const [x, y] of pts || []) { g.beginPath(); g.arc(cx + x * k, cy - y * k, 2.2, 0, Math.PI * 2); g.fill(); }
+  g.globalAlpha = 1;
+  g.fillStyle = css("--ink-3"); g.font = '11px "Segoe UI", system-ui';
+  g.fillText(`edge = ${span.toFixed(1)}%`, 6, h - 6);
+}
+
+// ---------------------------------------------------------------- live stream
+function connectLive() {
+  const es = new EventSource("/api/live");
+  es.addEventListener("state", ev => {
+    const f = JSON.parse(ev.data);
+    S.live = f;
+    const now = performance.now();
+    for (const [k, xk, yk] of [["l", "lx", "ly"], ["r", "rx", "ry"]]) {
+      const t = S.trail[k];
+      t.push([f[xk], f[yk], now]);
+      while (t.length && now - t[0][2] > 400) t.shift();
+    }
+  });
+  es.addEventListener("status", ev => {
+    S.status = JSON.parse(ev.data);
+    renderPad();
+    if (S.current && S.current.onStatus) S.current.onStatus(S.status);
+  });
+  es.onerror = () => { S.status = { state: "offline", message: "Lost the app. Is it still running?" }; renderPad(); };
+}
+function renderPad() {
+  const s = S.status || {};
+  const dot = $("#pad-dot"), d = s.device;
+  dot.className = "dot " + (s.state === "connected" ? "on" : s.state === "disconnected" || s.state === "none" ? "warn" : "off");
+  $("#pad-text").textContent = s.state === "connected" ? (d.display || d.name) : s.state === "offline" ? "App not running" : "No controller";
+  $("#pad-sub").textContent = s.state === "connected"
+    ? [cap(d.connection), d.battery ? `battery ${d.battery}` : "", s.rate ? `${fmt.hz(s.rate.median_hz)} Hz` : ""].filter(Boolean).join(" · ")
+    : (s.message || "");
+}
+
+// ---------------------------------------------------------------- jobs
+async function runJob(kind, onUpdate) {
+  let r;
+  try { r = await post("job/" + kind); } catch (e) { toast(esc(e.message)); return null; }
+  if (!r.ok) { toast(esc(r.message)); return null; }
+  const id = r.job.id;
+  for (;;) {
+    await sleep(120);
+    let j;
+    try { j = (await api("job")).job; } catch (e) { continue; }
+    if (!j || j.id !== id) return null;
+    onUpdate(j);
+    if (["done", "error", "cancelled"].includes(j.phase)) return j;
+  }
+}
+function countRing(remaining, total, label, rec) {
+  const r = 78, C = 2 * Math.PI * r, f = total ? Math.max(0, Math.min(1, remaining / total)) : 0;
+  return `<svg class="count-ring${rec ? " rec" : ""}" viewBox="0 0 180 180"><circle class="bg" cx="90" cy="90" r="${r}"/>
+    <circle class="fg" cx="90" cy="90" r="${r}" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - f)}"/>
+    <text x="90" y="98" text-anchor="middle">${Math.ceil(remaining)}</text><text class="sub" x="90" y="124" text-anchor="middle">${esc(label)}</text></svg>`;
+}
+
+// ---------------------------------------------------------------- devices view
+async function viewDevices(root) {
+  setCrumbs(`<h1>Devices</h1><span class="sub">The controller the coach reads, live</span>`);
+  const [st, devs] = await Promise.all([api("status"), api("devices")]);
+  const dz = st.latest_deadzone;
+  root.innerHTML = `<div class="page">
+    <div class="hero four" id="dev-hero"></div>
+    <div id="dev-note"></div>
+    <section class="panel">
+      <div class="panel-head"><h2>Live sticks</h2>
+        <div class="seg" id="zoom"><button data-z="1">Full</button><button data-z="5">5×</button><button data-z="20">20×</button></div></div>
+      <div class="sticks">
+        <div class="stick"><div class="stick-title"><span class="key-band" style="background:var(--s-left)"></span>Left stick</div><canvas id="cv-l"></canvas><div class="readout" id="ro-l"></div></div>
+        <div class="stick"><div class="stick-title"><span class="key-band" style="background:var(--s-right)"></span>Right stick</div><canvas id="cv-r"></canvas><div class="readout" id="ro-r"></div></div>
+        <div class="side-inputs">
+          <div><div class="stick-title" style="margin-bottom:8px">Triggers</div>
+            <div class="trig"><span>LT</span><div class="bar"><i id="tr-l"></i></div><span class="v" id="tv-l">0</span></div>
+            <div class="trig" style="margin-top:6px"><span>RT</span><div class="bar"><i id="tr-r"></i></div><span class="v" id="tv-r">0</span></div></div>
+          <div><div class="stick-title" style="margin-bottom:8px">Buttons</div><div class="pad-buttons" id="btns"></div></div>
+          <div class="small muted">Values are raw, before any deadzone. ${dz ? `The dashed ring is your last recommended deadzone (${dz.left_rec}% / ${dz.right_rec}%).` : "Run the deadzone test to see your deadzone ring here."}</div>
+        </div>
+      </div>
+    </section>
+    <div class="two" style="margin-top:18px">
+      <section class="panel"><div class="panel-head"><h2>Report rate test</h2><span class="hint">How often the pad sends new values</span></div><div id="rate-box"></div></section>
+      <section class="panel"><div class="panel-head"><h2>Controllers seen</h2><span class="hint">Name them so the drift history is easy to read</span></div><div id="dev-list"></div></section>
+    </div></div>`;
+  // The router moves these nodes out of root into the view, so keep a handle on the page itself.
+  const page = root.firstElementChild;
+
+  const BTN = ["a", "b", "x", "y", "lb", "rb", "view", "menu", "ls", "rs", "up", "down", "left", "right"];
+  $("#btns", page).innerHTML = BTN.map(b => `<span data-b="${b}">${b}</span>`).join("");
+
+  const hero = s => {
+    const on = s.state === "connected", d = on ? s.device : null, rate = on ? (s.rate || s.live_rate) : null, stats = on ? (s.stats || {}) : {};
+    const last = d && (devs.devices.find(x => x.id === d.device_id) || {}).last_rate;
+    const gone = !on && s.device ? `Last seen: ${esc(s.device.display || s.device.name)}` : "";
+    $("#dev-hero", page).innerHTML = `
+      <div class="stat"><div class="stat-label">Controller</div><div class="stat-value md">${d ? esc(d.display || d.name) : "Not connected"}</div>
+        <div class="stat-foot">${d ? `${fmt.ids(d)} · slot ${d.slot + 1}` : gone}</div></div>
+      <div class="stat"><div class="stat-label">Connection</div><div class="stat-value md">${d ? cap(d.connection) : "–"}</div>
+        <div class="stat-foot">${d && d.battery ? `Battery ${esc(d.battery)}` : d && d.connection === "wired" ? "USB" : ""}</div></div>
+      <div class="stat"><div class="stat-label">Report rate</div><div class="stat-value">${rate ? fmt.hz(rate.median_hz) : "–"}<span class="stat-unit">Hz</span></div>
+        <div class="stat-foot">${rate ? "live, while the sticks move" : "move a stick to measure"}${last ? ` · test: ${fmt.hz(last.median_hz)} Hz` : ""}</div></div>
+      <div class="stat"><div class="stat-label">Logger</div><div class="stat-value">${stats.poll_hz ? fmt.hz(stats.poll_hz) : "–"}<span class="stat-unit">reads/s</span></div>
+        <div class="stat-foot">${stats.poll_hz ? (stats.stalls ? `<span class="warn-ink">${stats.stalls} stall${stats.stalls > 1 ? "s" : ""} last second</span>` : `longest gap ${stats.worst_gap_ms.toFixed(1)} ms`) : ""}</div></div>`;
+    const note = s.state === "connected" ? (s.device.connection === "wireless" && rate && rate.median_hz < 200
+      ? callout("info", `<b>Bluetooth sends about ${fmt.hz(rate.median_hz)} reports a second.</b> That's enough to score aim, but a USB cable gives the analysis more detail if you want it.`) : "")
+      : callout("warn", `<b>${esc(s.message || "No controller.")}</b>`);
+    $("#dev-note", page).innerHTML = note ? `<div style="margin-bottom:18px">${note}</div>` : "";
+  };
+  hero(st);
+
+  const listHtml = () => devs.devices.length ? `<table class="plain"><tr><th>Controller</th><th>Last seen</th><th class="n">Tests</th></tr>
+    ${devs.devices.map(d => `<tr><td><div class="inline-edit"><input data-id="${d.id}" value="${esc(d.label || "")}" placeholder="${esc(d.name)}" maxlength="60"><button class="btn btn-ghost" data-save="${d.id}">Save</button></div>
+      <div class="small muted" style="margin-top:3px">${esc(d.name)} · ${fmt.ids(d)}</div></td><td>${fmt.ago(d.last_seen)}</td><td class="n">${d.tests}</td></tr>`).join("")}</table>`
+    : `<div class="empty"><b>No controllers yet</b>Connect one and it shows up here.</div>`;
+  $("#dev-list", page).innerHTML = listHtml();
+  $("#dev-list", page).onclick = async ev => {
+    const b = ev.target.closest("[data-save]");
+    if (!b) return;
+    const id = b.dataset.save, v = $(`input[data-id="${id}"]`, page).value;
+    await post(`device/${id}/label`, { label: v });
+    toast("Name saved.");
+  };
+
+  const rateIdle = () => {
+    const d = st.device, hist = d ? (devs.devices.find(x => x.id === d.device_id) || {}).rates || [] : [];
+    $("#rate-box", page).innerHTML = `<p class="muted small" style="margin:0 0 12px">Press Start, then move both sticks in fast circles for ${st.config.rate_test.duration_s} seconds. The pad only sends new values when something moves, so the sticks have to keep moving.</p>
+      <button class="btn btn-primary" id="rate-go">${ICON.pulse}Measure report rate</button>
+      ${hist.length ? `<table class="plain" style="margin-top:14px"><tr><th>When</th><th>Connection</th><th class="n">Rate</th><th class="n">Fastest</th></tr>
+        ${hist.slice(0, 6).map(r => `<tr><td>${fmt.dt(r.created_at)}</td><td>${cap(r.connection)}</td><td class="n">${fmt.hz(r.median_hz)} Hz</td><td class="n">${fmt.hz(r.fast_hz)} Hz</td></tr>`).join("")}</table>` : ""}`;
+    $("#rate-go", page).onclick = startRate;
+  };
+  const startRate = async () => {
+    const box = $("#rate-box", page);
+    const j = await runJob("rate", j => {
+      if (j.phase === "letgo" || j.phase === "moving")
+        box.innerHTML = `<div class="runner" style="grid-template-columns:150px 1fr;min-height:0">${countRing(j.remaining_s || 0, j.phase === "moving" ? st.config.rate_test.duration_s : 2, j.phase === "moving" ? "moving" : "get ready", j.phase === "moving")}
+          <div><h3>${j.phase === "moving" ? "Keep moving both sticks" : "Get ready"}</h3><p>${esc(j.message)}</p><button class="btn btn-ghost" id="rate-x">Cancel</button></div></div>`;
+      const x = $("#rate-x", page); if (x) x.onclick = () => post("job/cancel");
+    });
+    if (!j) return rateIdle();
+    if (j.phase === "done") {
+      const r = j.result;
+      toast(`<b>Report rate: ${fmt.hz(r.median_hz)} Hz</b>${r.at_least ? " (at least: the logger can't see faster)" : ""}`);
+      Object.assign(devs, await api("devices"));
+    } else if (j.phase === "error") toast(esc(j.message), 7000);
+    rateIdle();
+  };
+  rateIdle();
+
+  // Live drawing at the screen's refresh rate.
+  let raf = 0;
+  const cvL = $("#cv-l", page), cvR = $("#cv-r", page);
+  const setZoom = z => { S.zoom = z; $$("#zoom button", page).forEach(b => b.classList.toggle("on", +b.dataset.z === z)); };
+  setZoom(S.zoom);
+  $("#zoom", page).onclick = ev => { const b = ev.target.closest("[data-z]"); if (b) setZoom(+b.dataset.z); };
+  const ro = (x, y) => {
+    const m = Math.hypot(x, y) / FULL * 100;
+    return `<div>x<b>${String(x).padStart(6)}</b></div><div>y<b>${String(y).padStart(6)}</b></div><div>tilt<b>${m.toFixed(1)}%</b></div>`;
+  };
+  const frame = () => {
+    raf = requestAnimationFrame(frame);
+    const f = S.live;
+    const now = performance.now();
+    for (const k of ["l", "r"]) { const t = S.trail[k]; while (t.length && now - t[0][2] > 400) t.shift(); }
+    drawStick(cvL, f && f.lx, f && f.ly, S.trail.l, dz && dz.left_rec, css("--s-left"), S.zoom);
+    drawStick(cvR, f && f.rx, f && f.ry, S.trail.r, dz && dz.right_rec, css("--s-right"), S.zoom);
+    if (!f) return;
+    $("#ro-l", page).innerHTML = ro(f.lx, f.ly);
+    $("#ro-r", page).innerHTML = ro(f.rx, f.ry);
+    $("#tr-l", page).style.width = (f.lt / 255 * 100) + "%"; $("#tv-l", page).textContent = f.lt;
+    $("#tr-r", page).style.width = (f.rt / 255 * 100) + "%"; $("#tv-r", page).textContent = f.rt;
+    $$("#btns span", page).forEach(s => s.classList.toggle("on", f.b.includes(s.dataset.b)));
+  };
+  return {
+    mounted() { frame(); },
+    cleanup() { cancelAnimationFrame(raf); },
+    onStatus(s) {
+      const prevId = st.device && st.device.device_id;
+      Object.assign(st, { state: s.state, message: s.message, device: s.device, stats: s.stats, rate: s.rate });
+      hero(st);
+      if (s.device && s.device.device_id !== prevId) route(true);
+    },
+  };
+}
+
+// ---------------------------------------------------------------- deadzone view
+async function viewDeadzone(root, arg) {
+  setCrumbs(`<h1>Deadzone test</h1><span class="sub">How far your sticks move when nobody touches them</span>`);
+  const st = await api("status");
+  const c = st.config.deadzone;
+  const devId = st.device ? st.device.device_id : null;
+  root.innerHTML = `<div class="page">
+    <section class="panel"><div id="dz-run"></div><div id="dz-result"></div></section>
+    <section class="panel"><div class="panel-head"><h2>Drift history</h2>
+      <select class="select" id="dz-dev"></select></div>
+      <div class="legend" style="margin-bottom:8px"><span><span class="key-line" style="background:var(--s-left)"></span>Left stick, largest resting movement</span>
+        <span><span class="key-line" style="background:var(--s-right)"></span>Right stick</span></div>
+      <div class="chart" id="dz-chart"></div><div id="dz-table" style="margin-top:14px"></div></section></div>`;
+  const page = root.firstElementChild;
+
+  const idle = () => {
+    $("#dz-run", page).innerHTML = `<div class="runner">
+      <svg class="count-ring" viewBox="0 0 180 180"><circle class="bg" cx="90" cy="90" r="78"/><circle cx="90" cy="90" r="22" style="stroke:var(--warn);stroke-width:2;stroke-dasharray:4 4"/><circle cx="90" cy="90" r="5" style="fill:var(--s-left);stroke:none"/></svg>
+      <div><h3>Find the lowest safe deadzone</h3>
+        <ol class="steps"><li>Press Start, then put the controller down on a flat surface.</li>
+          <li>Don't touch it for ${c.countdown_s + c.duration_s} seconds (${c.countdown_s} s to let go, ${c.duration_s} s recording).</li>
+          <li>Each stick gets the lowest whole % above its largest resting movement plus ${c.margin_pct}%, never below ${c.start_pct}%.</li></ol>
+        ${st.state === "connected" ? `<button class="btn btn-primary" id="dz-go">${ICON.play}Start deadzone test</button>`
+          : callout("warn", `<b>${esc(st.message || "No controller connected.")}</b>`)}</div></div>`;
+    const b = $("#dz-go", page); if (b) b.onclick = start;
+  };
+  const start = async () => {
+    $("#dz-result", page).innerHTML = "";
+    const j = await runJob("deadzone", j => {
+      if (j.phase !== "letgo" && j.phase !== "recording") return;
+      const rec = j.phase === "recording";
+      $("#dz-run", page).innerHTML = `<div class="runner">${countRing(j.remaining_s || 0, rec ? c.duration_s : c.countdown_s, rec ? "recording" : "let go", rec)}
+        <div><h3>${rec ? "Recording. Don't touch the controller." : "Let go of the controller"}</h3><p>${esc(j.message)}</p>
+        <button class="btn btn-ghost" id="dz-x">${ICON.stop}Cancel</button></div></div>`;
+      $("#dz-x", page).onclick = () => post("job/cancel");
+    });
+    idle();
+    if (!j) return;
+    if (j.phase === "done") { showResult(j.result); loadHistory(); }
+    else $("#dz-result", page).innerHTML = `<div class="callouts">${callout(j.phase === "error" ? "crit" : "info", esc(j.message))}</div>`;
+  };
+  const card = (name, s, pts, color) => `<div class="res-card"><div>
+      <h4><span class="key-band" style="background:${color}"></span>${name} stick</h4>
+      <div class="res-big">${s.recommended_pct}%<small>recommended deadzone</small></div>
+      <dl><dt>Largest resting movement</dt><dd>${fmt.pct(s.peak_pct, 2)}</dd>
+        <dt>Rests at (x, y)</dt><dd>${fmt.pct(s.offset_x_pct, 2)}, ${fmt.pct(s.offset_y_pct, 2)}</dd>
+        <dt>Wobble (RMS)</dt><dd>${fmt.pct(s.noise_pct, 3)}</dd>
+        <dt>Verdict</dt><dd>${s.drift ? '<span class="warn-ink">Drifts</span>' : '<span class="ok-ink">No drift</span>'}</dd></dl></div>
+      <canvas data-stick="${name.toLowerCase()}" title="Every resting position; dashed ring = recommended deadzone"></canvas></div>`;
+  const showResult = r => {
+    const warn = r.warnings.map(w => callout(r.status === "moved" ? "warn" : "info", esc(w))).join("");
+    const head = r.status === "ok"
+      ? callout("info", `<b>Saved for ${esc(r.device)}.</b> ${r.reports.toLocaleString()} reports in ${r.duration_s} s. Set these in Fortnite under Controller → Deadzone.`)
+      : callout("warn", "<b>Not saved: the controller wasn't resting.</b>");
+    $("#dz-result", page).innerHTML = `<div class="callouts">${head}${warn}</div>
+      ${r.status === "ok" ? `<div class="result-grid">${card("Left", r.left, r.points.left, css("--s-left"))}${card("Right", r.right, r.points.right, css("--s-right"))}</div>` : ""}`;
+    if (r.status === "ok") {
+      drawScatter($('canvas[data-stick="left"]', page), r.points.left, r.left.recommended_pct, css("--s-left"));
+      drawScatter($('canvas[data-stick="right"]', page), r.points.right, r.right.recommended_pct, css("--s-right"));
+    }
+  };
+
+  const devs = (await api("devices")).devices;
+  const sel = $("#dz-dev", page);
+  sel.innerHTML = devs.length ? devs.map(d => `<option value="${d.id}" ${d.id === devId ? "selected" : ""}>${esc(d.display)}</option>`).join("") : "<option>No controllers yet</option>";
+  sel.onchange = () => loadHistory();
+  const loadHistory = async () => {
+    for (const ch of S.charts) { ch.ro.disconnect(); ch.u.destroy(); }
+    S.charts = [];
+    const id = sel.value;
+    const tests = id && !isNaN(+id) ? (await api("deadzone?device=" + id)).tests : [];
+    const el = $("#dz-chart", page);
+    el.innerHTML = "";
+    if (!tests.length) {
+      el.innerHTML = `<div class="chart-empty" style="height:120px">No tests yet for this controller.</div>`;
+      $("#dz-table", page).innerHTML = "";
+      return;
+    }
+    const asc = [...tests].reverse();
+    chart(el, {
+      height: 240,
+      data: [asc.map(t => t.created_at), asc.map(t => t.left_peak), asc.map(t => t.right_peak)],
+      series: [{ label: "Left", color: css("--s-left") }, { label: "Right", color: css("--s-right") }],
+      yFmt: v => v + "%",
+      tip: (u, i) => tipRow(css("--s-left"), "Left", `${fmt.pct(asc[i].left_peak, 2)} → ${asc[i].left_rec}%`)
+        + tipRow(css("--s-right"), "Right", `${fmt.pct(asc[i].right_peak, 2)} → ${asc[i].right_rec}%`),
+    });
+    $("#dz-table", page).innerHTML = `<table class="plain"><tr><th>When</th><th class="n">Left resting</th><th class="n">Left deadzone</th><th class="n">Right resting</th><th class="n">Right deadzone</th><th class="n">Reports</th></tr>
+      ${tests.slice(0, 12).map(t => `<tr class="click" data-t="${t.id}"><td>${fmt.dt(t.created_at)}</td><td class="n">${fmt.pct(t.left_peak, 2)}</td><td class="n"><b>${t.left_rec}%</b></td>
+        <td class="n">${fmt.pct(t.right_peak, 2)}</td><td class="n"><b>${t.right_rec}%</b></td><td class="n">${t.reports.toLocaleString()}</td></tr>`).join("")}</table>`;
+    $("#dz-table", page).onclick = ev => {
+      const tr = ev.target.closest("[data-t]");
+      if (!tr) return;
+      const t = tests.find(x => x.id === +tr.dataset.t);
+      const L = { ...t.details.left }, R = { ...t.details.right };
+      showResult({ status: t.status, device: t.device, reports: t.reports, duration_s: t.duration_s, left: L, right: R,
+        points: t.details.points || {}, warnings: t.details.warnings || [] });
+      $("#view").scrollTo({ top: 0, behavior: "smooth" });
+    };
+  };
+  idle();
+  return {
+    mounted() { loadHistory(); },
+    onStatus(s) {
+      const was = st.state;
+      Object.assign(st, { state: s.state, message: s.message, device: s.device });
+      if (was !== s.state && !$("#dz-x", page)) idle();
+    },
+  };
+}
+
+// ---------------------------------------------------------------- router
+function setCrumbs(html) { $("#crumbs").innerHTML = html; }
+const VIEWS = { devices: viewDevices, deadzone: viewDeadzone };
+function parseHash() {
+  const [name, arg] = location.hash.replace(/^#\/?/, "").split("/");
+  return VIEWS[name] ? { name, arg } : { name: "devices" };
+}
+let routing = 0;
+async function route(soft = false) {
+  const { name, arg } = parseHash();
+  const my = ++routing;
+  $$("#nav a").forEach(a => a.classList.toggle("active", a.dataset.view === name));
+  const old = S.charts;
+  S.charts = [];
+  const holder = document.createElement("div");
+  let ctl = null;
+  try { ctl = await VIEWS[name](holder, arg); }
+  catch (e) { holder.innerHTML = `<div class="page empty"><b>Couldn't load this view</b>${esc(e.message)}</div>`; }
+  if (my !== routing) { if (ctl && ctl.cleanup) ctl.cleanup(); return; }
+  if (S.current && S.current.cleanup) S.current.cleanup();
+  for (const c of old) { c.ro.disconnect(); c.u.destroy(); }
+  hideTip();
+  if (soft && holder.firstElementChild) holder.firstElementChild.classList.remove("page");
+  $("#view").replaceChildren(...holder.childNodes);
+  S.current = { name, arg, ...(ctl || {}) };
+  if (ctl && ctl.mounted) ctl.mounted();
+}
+function applyTheme(t, save = true) {
+  document.documentElement.dataset.theme = t;
+  if (save) localStorage.setItem("aim-theme", t);
+  $("#theme-label").textContent = t === "dark" ? "Light theme" : "Dark theme";
+}
+function init() {
+  applyTheme(document.documentElement.dataset.theme || "dark", false);
+  $("#theme-toggle").onclick = () => { applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"); route(true); };
+  addEventListener("hashchange", () => route(false));
+  connectLive();
+  route(false);
+}
+init();

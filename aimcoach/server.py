@@ -1,0 +1,354 @@
+"""Local dashboard server (127.0.0.1 only): static files, a JSON API, a live stream
+of the controller state (Server-Sent Events) and the test jobs.
+
+It only reads the controller and the database. It never talks to Fortnite."""
+
+from __future__ import annotations
+
+import json
+import logging
+import mimetypes
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from . import __version__, db
+from .analysis import deadzone as dz
+from .analysis.rates import estimate_report_rate
+from .controller.manager import ControllerManager, Recorder
+from .controller.xinput import buttons_list
+
+log = logging.getLogger("dashboard")
+WEB = Path(__file__).resolve().parent / "web"
+
+
+class JobError(Exception):
+    pass
+
+
+class App:
+    def __init__(self, cfg, mgr: ControllerManager):
+        self.cfg = cfg
+        self.mgr = mgr
+        self._local = threading.local()
+        self._job_lock = threading.Lock()
+        self.job: dict | None = None
+        self._cancel = threading.Event()
+
+    def conn(self):
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            c = self._local.conn = db.connect(self.cfg.db_path)
+        return c
+
+    # -- read endpoints ---------------------------------------------------------------
+    def status(self, q) -> dict:
+        s = self.mgr.snapshot()
+        s.pop("latest", None)
+        s["version"] = __version__
+        s["live_rate"] = self.mgr.live_rate() if s["state"] == "connected" else None
+        s["latest_deadzone"] = None
+        if s["device"]:
+            s["latest_deadzone"] = db.latest_deadzone(self.conn(), s["device"]["device_id"])
+        s["config"] = {k: self.cfg.raw[k] for k in ("deadzone", "rate_test")}
+        return s
+
+    def devices(self, q) -> dict:
+        c = self.conn()
+        devs = db.list_devices(c)
+        for d in devs:
+            d["rates"] = db.rate_history(c, d["id"], limit=20)
+        return {"devices": devs}
+
+    def deadzone_history(self, q) -> dict:
+        dev = q.get("device", [None])[0]
+        return {"tests": db.deadzone_history(self.conn(), int(dev) if dev else None)}
+
+    def job_state(self, q) -> dict:
+        with self._job_lock:
+            j = dict(self.job) if self.job else None
+        if j and j.get("phase_ends"):
+            j["remaining_s"] = max(0.0, j["phase_ends"] - time.time())
+        return {"job": j}
+
+    # -- jobs -------------------------------------------------------------------------
+    def start_job(self, kind: str) -> dict:
+        runner = {"deadzone": self._deadzone_job, "rate": self._rate_job}.get(kind)
+        if runner is None:
+            return {"ok": False, "message": "Unknown test."}
+        with self._job_lock:
+            if self.job and self.job["phase"] not in ("done", "error", "cancelled"):
+                return {"ok": False, "message": "A test is already running."}
+            if self.mgr.state != "connected":
+                return {"ok": False, "message": self.mgr.message or "No controller connected."}
+            self._cancel.clear()
+            self.job = {"id": uuid.uuid4().hex[:8], "kind": kind, "phase": "starting", "phase_ends": None,
+                        "result": None, "message": "", "started": time.time()}
+        threading.Thread(target=self._run_job, args=(runner,), name=f"job-{kind}", daemon=True).start()
+        return {"ok": True, "job": self.job}
+
+    def cancel_job(self) -> dict:
+        self._cancel.set()
+        return {"ok": True}
+
+    def _phase(self, phase: str, seconds: float | None = None, message: str = "") -> None:
+        with self._job_lock:
+            self.job.update(phase=phase, message=message,
+                            phase_ends=(time.time() + seconds) if seconds else None)
+
+    def _wait(self, seconds: float) -> None:
+        if self._cancel.wait(seconds):
+            raise JobError("cancelled")
+
+    def _run_job(self, runner) -> None:
+        try:
+            result = runner()
+            with self._job_lock:
+                self.job.update(phase="done", result=result, phase_ends=None)
+        except JobError as e:
+            with self._job_lock:
+                cancelled = str(e) == "cancelled"
+                self.job.update(phase="cancelled" if cancelled else "error", phase_ends=None,
+                                message="Test cancelled. Nothing was saved." if cancelled else str(e))
+        except Exception as e:  # noqa: BLE001 - shown on the page and logged
+            log.exception("test failed")
+            with self._job_lock:
+                self.job.update(phase="error", phase_ends=None, message=f"The test failed: {e}")
+
+    def _record(self, seconds: float, phase: str, message: str) -> tuple[list, Recorder, dict]:
+        device = self.mgr.device
+        if self.mgr.state != "connected" or not device:
+            raise JobError("The controller isn't connected.")
+        rec = Recorder(self.mgr)
+        rec.start()
+        self._phase(phase, seconds, message)
+        try:
+            self._wait(seconds)
+        finally:
+            samples = rec.stop()
+        if rec.dropped or self.mgr.state != "connected":
+            raise JobError("The controller disconnected during the test, so nothing was saved. Reconnect it and try again.")
+        if not self.mgr.device or self.mgr.device["device_id"] != device["device_id"]:
+            raise JobError("A different controller connected during the test. Nothing was saved.")
+        return samples, rec, device
+
+    def _deadzone_job(self) -> dict:
+        c = self.cfg.raw["deadzone"]
+        self._phase("letgo", c["countdown_s"], "Let go of the controller and put it down.")
+        self._wait(c["countdown_s"])
+        samples, rec, device = self._record(c["duration_s"], "recording", "Recording resting values. Don't touch it.")
+        result = dz.analyze(samples, rec.t_end, c["start_pct"], c["margin_pct"], c["moved_abort_pct"])
+        result["device"] = device.get("display") or device["name"]
+        result["saved"] = False
+        if result["status"] == "ok":
+            result["id"] = db.save_deadzone(self.conn(), device["device_id"], result)
+            result["saved"] = True
+        return result
+
+    def _rate_job(self) -> dict:
+        c = self.cfg.raw["rate_test"]
+        self._phase("letgo", 2, "Get ready to move both sticks in circles.")
+        self._wait(2)
+        samples, rec, device = self._record(c["duration_s"], "moving", "Move both sticks in fast circles.")
+        ctl = self.cfg.raw["controller"]
+        r = estimate_report_rate([s[0] for s in samples], ctl["idle_gap_ms"], min_intervals=c["min_reports"],
+                                 poll_hz=self.mgr.stats.get("poll_hz") or ctl["poll_hz"])
+        if r is None:
+            raise JobError("Too few controller reports to measure. Keep both sticks moving in circles the whole time.")
+        r["poll_hz"] = round(self.mgr.stats.get("poll_hz", 0), 1)
+        r["connection"] = device.get("connection")
+        r["id"] = db.save_rate(self.conn(), device["device_id"], device.get("connection") or "unknown", r)
+        return r
+
+    # -- writes -----------------------------------------------------------------------
+    def set_label(self, device_id: int, body: dict) -> dict:
+        db.set_label(self.conn(), device_id, str(body.get("label", "")))
+        return {"ok": True}
+
+
+def _live_frame(latest) -> dict | None:
+    if latest is None:
+        return None
+    t, pkt, btn, lt, rt, lx, ly, rx, ry = latest
+    return {"t": t, "lx": lx, "ly": ly, "rx": rx, "ry": ry, "lt": lt, "rt": rt, "b": buttons_list(btn)}
+
+
+def make_handler(app: App):
+    gets = {"status": app.status, "devices": app.devices, "deadzone": app.deadzone_history, "job": app.job_state}
+    allowed = {"localhost", "127.0.0.1", "::1"}
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "aimcoach"
+
+        def _host_ok(self) -> bool:
+            # Refuse other host names (DNS rebinding): only this PC's own addresses.
+            h = (self.headers.get("Host") or "").strip().lower()
+            if h.startswith("["):
+                h = h[1:h.find("]")] if "]" in h else h
+            elif h.count(":") == 1:
+                h = h.rsplit(":", 1)[0]
+            return h in allowed
+
+        def log_message(self, fmt, *args):
+            log.debug("%s %s", self.address_string(), fmt % args)
+
+        def _send(self, status, body: bytes, ctype: str, cache: bool = False):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "max-age=3600" if cache else "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, obj, status=200):
+            self._send(status, json.dumps(obj, default=str).encode("utf-8"), "application/json; charset=utf-8")
+
+        def do_GET(self):
+            if not self._host_ok():
+                return self._json({"error": "unknown host name"}, 403)
+            u = urlparse(self.path)
+            parts = [p for p in u.path.split("/") if p]
+            try:
+                if parts[:1] == ["api"]:
+                    if parts[1:] == ["live"]:
+                        return self._live()
+                    if len(parts) == 2 and parts[1] in gets:
+                        return self._json(gets[parts[1]](parse_qs(u.query)))
+                    return self._json({"error": "not found"}, 404)
+                return self._static(u.path)
+            except (BrokenPipeError, ConnectionResetError):
+                return None
+            except Exception as e:  # noqa: BLE001
+                log.exception("request failed: %s", self.path)
+                return self._json({"error": str(e)}, 500)
+
+        def do_POST(self):
+            if not self._host_ok():
+                return self._json({"error": "unknown host name"}, 403)
+            if self.headers.get("X-Aim") != "1":  # only the page itself sends this header
+                return self._json({"error": "forbidden"}, 403)
+            parts = [p for p in urlparse(self.path).path.split("/") if p]
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                if len(parts) == 3 and parts[:2] == ["api", "job"]:
+                    if parts[2] == "cancel":
+                        return self._json(app.cancel_job())
+                    return self._json(app.start_job(parts[2]))
+                if len(parts) == 4 and parts[:2] == ["api", "device"] and parts[3] == "label":
+                    return self._json(app.set_label(int(parts[2]), body))
+                return self._json({"error": "not found"}, 404)
+            except Exception as e:  # noqa: BLE001
+                log.exception("request failed: %s", self.path)
+                return self._json({"error": str(e)}, 500)
+
+        def _static(self, path: str):
+            if path in ("", "/"):
+                path = "/index.html"
+            target = (WEB / path.lstrip("/")).resolve()
+            if WEB not in target.parents or not target.is_file():
+                return self._send(404, b"not found", "text/plain")
+            ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+            if ctype.startswith("text/") or ctype == "application/javascript":
+                ctype += "; charset=utf-8"
+            return self._send(200, target.read_bytes(), ctype, cache="vendor" in target.parts)
+
+        def _live(self):
+            """Stream the stick state at live_hz, and a status line once a second."""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            period = 1.0 / max(1, int(app.cfg.get("dashboard", "live_hz")))
+            last_t, last_status = None, 0.0
+            try:
+                while not getattr(self.server, "closing", False):
+                    latest = app.mgr.latest
+                    if latest is not None and latest[0] != last_t:
+                        last_t = latest[0]
+                        self.wfile.write(b"event: state\ndata: " + json.dumps(_live_frame(latest)).encode() + b"\n\n")
+                    now = time.time()
+                    if now - last_status >= 1.0:
+                        last_status = now
+                        snap = app.mgr.snapshot()
+                        st = {"state": snap["state"], "message": snap["message"], "stats": snap["stats"],
+                              "device": snap["device"], "rate": app.mgr.live_rate() if snap["state"] == "connected" else None}
+                        self.wfile.write(b"event: status\ndata: " + json.dumps(st, default=str).encode() + b"\n\n")
+                    self.wfile.flush()
+                    time.sleep(period)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+    return Handler
+
+
+def _edge_path() -> str | None:
+    for p in (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+              r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"):
+        if os.path.exists(p):
+            return p
+    return shutil.which("msedge")
+
+
+def _port_free(host: str, port: int) -> bool:
+    with socket.socket() as s:
+        try:
+            s.bind((host, port))
+            return True
+        except OSError:
+            return False
+
+
+def open_window(cfg, url: str):
+    mode = cfg.get("dashboard", "open_in")
+    if mode == "none":
+        return None
+    edge = _edge_path() if mode == "edge-app" else None
+    if edge:
+        profile = cfg.data_dir / "edge-app-profile"
+        return subprocess.Popen([edge, f"--app={url}", "--window-size=1560,980", f"--user-data-dir={profile}",
+                                 "--no-first-run", "--no-default-browser-check"])
+    webbrowser.open(url)
+    return None
+
+
+def serve(cfg, open_window_flag: bool = True, port: int | None = None) -> int:
+    host = cfg.get("dashboard", "host")
+    port = port or int(cfg.get("dashboard", "port"))
+    url = f"http://{host}:{port}/"
+    if not _port_free(host, port):
+        print(f"The aim coach is already running at {url}; opening it.")
+        if open_window_flag:
+            open_window(cfg, url)
+        return 0
+    mgr = ControllerManager(cfg)
+    mgr.start()
+    app = App(cfg, mgr)
+    httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    httpd.daemon_threads = True
+    print(f"Aim coach dashboard at {url}  (Ctrl+C to stop)", flush=True)
+    proc = open_window(cfg, url) if open_window_flag else None
+    if proc is not None:
+        def watch():
+            proc.wait()
+            print("Dashboard window closed; stopping.", flush=True)
+            httpd.closing = True
+            httpd.shutdown()
+        threading.Thread(target=watch, daemon=True).start()
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.closing = True
+        httpd.server_close()
+        mgr.stop()
+    return 0

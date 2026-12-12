@@ -1,0 +1,7 @@
+# Milestone 1 needs only Python 3.11+ (3.13 tested) and its standard library:
+# ctypes (XInput), multiprocessing, sqlite3, tomllib, http.server, unittest.
+# Nothing to pip install yet. Later milestones add packages, each one only
+# after the owner says yes to it.
+#
+# The dashboard's chart library is vendored, not installed (copied from the
+# Roblox CCU tracker): uPlot 1.6.32 (MIT, by Leon Sorokin) in aimcoach/web/vendor/

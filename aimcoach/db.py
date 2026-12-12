@@ -1,0 +1,150 @@
+"""SQLite storage. One file (data/aimcoach.db); the schema grows with each milestone
+through numbered migrations, so an older database is upgraded in place."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+
+MIGRATIONS: list[str] = [
+    # 1: Milestone 1 - devices, deadzone tests, report-rate tests
+    """
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE devices (
+        id INTEGER PRIMARY KEY,
+        backend TEXT NOT NULL,            -- 'xinput' (later 'sdl')
+        vid INTEGER, pid INTEGER,         -- USB vendor / product id when the backend reports it
+        name TEXT NOT NULL,               -- best guess from the ids
+        label TEXT,                       -- the owner's own name for it
+        connection TEXT,                  -- 'wired' / 'wireless' / 'unknown' (last seen)
+        first_seen REAL NOT NULL, last_seen REAL NOT NULL,
+        UNIQUE (backend, vid, pid)
+    );
+    CREATE TABLE deadzone_tests (
+        id INTEGER PRIMARY KEY,
+        device_id INTEGER NOT NULL REFERENCES devices(id),
+        created_at REAL NOT NULL,
+        duration_s REAL NOT NULL,
+        reports INTEGER NOT NULL,          -- state changes seen during the test
+        status TEXT NOT NULL,              -- 'ok' or 'moved'
+        left_peak REAL, left_off_x REAL, left_off_y REAL, left_noise REAL, left_rec INTEGER,
+        right_peak REAL, right_off_x REAL, right_off_y REAL, right_noise REAL, right_rec INTEGER,
+        details TEXT                       -- JSON: per-axis numbers, warnings, rest points for the plot
+    );
+    CREATE INDEX deadzone_tests_dev ON deadzone_tests (device_id, created_at);
+    CREATE TABLE rate_tests (
+        id INTEGER PRIMARY KEY,
+        device_id INTEGER NOT NULL REFERENCES devices(id),
+        created_at REAL NOT NULL,
+        connection TEXT,
+        median_hz REAL, fast_hz REAL, reports INTEGER, poll_hz REAL
+    );
+    """,
+]
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=10, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = connect(path)
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    for i, sql in enumerate(MIGRATIONS[version:], start=version + 1):
+        with conn:
+            conn.executescript(sql)
+            conn.execute(f"PRAGMA user_version = {i}")
+    return conn
+
+
+# -- devices -----------------------------------------------------------------------
+def upsert_device(conn, backend: str, vid: int | None, pid: int | None, name: str, connection: str) -> int:
+    now = time.time()
+    with conn:
+        row = conn.execute("SELECT id FROM devices WHERE backend = ? AND vid IS ? AND pid IS ?",
+                           (backend, vid, pid)).fetchone()
+        if row:
+            conn.execute("UPDATE devices SET last_seen = ?, connection = ?, name = ? WHERE id = ?",
+                         (now, connection, name, row["id"]))
+            return row["id"]
+        cur = conn.execute("INSERT INTO devices (backend, vid, pid, name, connection, first_seen, last_seen) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?)", (backend, vid, pid, name, connection, now, now))
+        return cur.lastrowid
+
+
+def device_display_name(row) -> str:
+    return row["label"] or row["name"]
+
+
+def list_devices(conn) -> list[dict]:
+    out = []
+    for d in conn.execute("SELECT * FROM devices ORDER BY last_seen DESC"):
+        item = dict(d)
+        item["display"] = device_display_name(d)
+        item["tests"] = conn.execute("SELECT COUNT(*) FROM deadzone_tests WHERE device_id = ?", (d["id"],)).fetchone()[0]
+        last = conn.execute("SELECT * FROM rate_tests WHERE device_id = ? ORDER BY created_at DESC LIMIT 1",
+                            (d["id"],)).fetchone()
+        item["last_rate"] = dict(last) if last else None
+        out.append(item)
+    return out
+
+
+def set_label(conn, device_id: int, label: str) -> None:
+    label = label.strip()[:60] or None
+    with conn:
+        conn.execute("UPDATE devices SET label = ? WHERE id = ?", (label, device_id))
+
+
+# -- deadzone tests ------------------------------------------------------------------
+def save_deadzone(conn, device_id: int, result: dict) -> int:
+    L, R = result["left"], result["right"]
+    details = {"left": L, "right": R, "warnings": result.get("warnings", []), "points": result.get("points", {})}
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO deadzone_tests (device_id, created_at, duration_s, reports, status, "
+            "left_peak, left_off_x, left_off_y, left_noise, left_rec, "
+            "right_peak, right_off_x, right_off_y, right_noise, right_rec, details) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (device_id, time.time(), result["duration_s"], result["reports"], result["status"],
+             L["peak_pct"], L["offset_x_pct"], L["offset_y_pct"], L["noise_pct"], L["recommended_pct"],
+             R["peak_pct"], R["offset_x_pct"], R["offset_y_pct"], R["noise_pct"], R["recommended_pct"],
+             json.dumps(details)))
+        return cur.lastrowid
+
+
+def deadzone_history(conn, device_id: int | None = None, limit: int = 200) -> list[dict]:
+    q = ("SELECT t.*, COALESCE(d.label, d.name) AS device FROM deadzone_tests t JOIN devices d ON d.id = t.device_id "
+         + ("WHERE t.device_id = ? " if device_id else "") + "ORDER BY t.created_at DESC LIMIT ?")
+    args = (device_id, limit) if device_id else (limit,)
+    out = []
+    for r in conn.execute(q, args):
+        item = dict(r)
+        item["details"] = json.loads(item["details"] or "{}")
+        out.append(item)
+    return out
+
+
+def latest_deadzone(conn, device_id: int) -> dict | None:
+    rows = deadzone_history(conn, device_id, limit=1)
+    return rows[0] if rows else None
+
+
+# -- report-rate tests ----------------------------------------------------------------
+def save_rate(conn, device_id: int, connection: str, r: dict) -> int:
+    with conn:
+        cur = conn.execute("INSERT INTO rate_tests (device_id, created_at, connection, median_hz, fast_hz, reports, poll_hz) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (device_id, time.time(), connection, r["median_hz"], r["fast_hz"], r["reports"], r.get("poll_hz")))
+        return cur.lastrowid
+
+
+def rate_history(conn, device_id: int, limit: int = 50) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM rate_tests WHERE device_id = ? ORDER BY created_at DESC LIMIT ?", (device_id, limit))]

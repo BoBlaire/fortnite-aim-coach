@@ -1,0 +1,6 @@
+data/
+__pycache__/
+*.pyc
+
+# not for GitHub
+.vscode/
