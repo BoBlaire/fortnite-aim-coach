@@ -12,7 +12,7 @@ import time
 from collections import deque
 
 from .. import db
-from ..analysis.rates import estimate_report_rate
+from ..analysis.rates import estimate_report_rate, moving_flags
 from . import logger as logger_proc
 
 log = logging.getLogger("controller")
@@ -34,7 +34,13 @@ class ControllerManager:
         self.state = "starting"                 # starting / connected / none / disconnected / error
         self.message = ""
         self.stats: dict = {}
+        self.stats_history: deque[dict] = deque(maxlen=600)   # last 10 minutes of per-second stats
+        self.slots: list[dict] = []             # every pad the logger sees (it lists them every 2 s)
         self.disconnects = 0
+        # Slots are 1-4 for people (config, dashboard, probe) and 0-3 for XInput.
+        self.logger_slot = "auto" if c["slot"] == "auto" else int(c["slot"]) - 1
+        self.pinned = False                     # True when the dashboard pinned a slot (until restart)
+        self._gen = 0                           # which logger child the reader threads belong to
         self._lock = threading.Lock()
         self._listeners: list = []
         self._proc = None
@@ -59,12 +65,30 @@ class ControllerManager:
         # that event's internal lock held, and set() on it would then block forever.
         self._stop = ctx.Event()
         c = self.cfg.raw["controller"]
+        self._gen += 1
         self._proc = ctx.Process(target=logger_proc.run, name="aimcoach-controller-logger", daemon=True,
-                                 args=(send, self._stop, self.poll_hz, c["slot"], c["stall_warn_ms"]))
+                                 args=(send, self._stop, self.poll_hz, self.logger_slot, c["stall_warn_ms"]))
         self._proc.start()
         self._spawned_at = time.monotonic()
         send.close()  # the child holds the only send end, so recv() ends when the child exits
-        threading.Thread(target=self._reader, args=(recv,), name="controller-reader", daemon=True).start()
+        threading.Thread(target=self._reader, args=(recv, self._gen), name="controller-reader", daemon=True).start()
+
+    def set_slot(self, slot) -> dict:
+        """Pin the logger to slot 1-4, or "auto". Lasts until the app restarts."""
+        if slot != "auto" and (type(slot) is not int or slot not in (1, 2, 3, 4)):
+            return {"ok": False, "message": "Slot must be 1-4 or auto."}
+        self.stop()
+        self.logger_slot = "auto" if slot == "auto" else slot - 1
+        self.pinned = slot != "auto"
+        self._restarts = 0
+        self._fatal = False
+        self.state, self.message = "starting", ""
+        with self._lock:
+            self.device = None
+            self.latest = None
+            self.recent.clear()
+        self.start()
+        return {"ok": True}
 
     def stop(self) -> None:
         self._stopping.set()
@@ -99,13 +123,15 @@ class ControllerManager:
                 log.exception("controller listener failed")
 
     # -- the reader thread ----------------------------------------------------------------
-    def _reader(self, conn) -> None:
+    def _reader(self, conn, gen: int | None = None) -> None:
         while True:
             try:
                 kind, payload = conn.recv()
             except (EOFError, OSError):
-                self._logger_ended()
+                self._logger_ended(gen)
                 return
+            if gen is not None and gen != self._gen:
+                return  # a logger we already replaced (slot change): ignore the rest
             # One bad message must never kill this thread: if it died, the dashboard
             # would show frozen values and the logger would block on a full pipe.
             try:
@@ -125,14 +151,15 @@ class ControllerManager:
             self._notify("samples", payload)
         elif kind == "stats":
             self.stats = payload
+            self.stats_history.append(payload)
         elif kind == "event":
             self._on_event(payload)
             self._notify("event", payload)
 
-    def _logger_ended(self) -> None:
+    def _logger_ended(self, gen: int | None = None) -> None:
         """The pipe closed: either we stopped the logger, or it died."""
-        if self._stopping.is_set():
-            return  # we asked it to stop
+        if self._stopping.is_set() or (gen is not None and gen != self._gen):
+            return  # we asked it to stop, or it's a logger we already replaced
         self._notify("event", {"kind": "logger_stopped"})
         if time.monotonic() - self._spawned_at >= STABLE_S:
             self._restarts = 0
@@ -174,7 +201,17 @@ class ControllerManager:
         elif k == "none":
             self.stats = {}
             self.state = "none"
-            self.message = "No controller found. Turn it on or plug it in; the app checks every second."
+            if ev.get("slot") is not None:
+                self.message = (f"No controller in slot {ev['slot'] + 1}, the slot the app is pinned to. "
+                                "Pick another slot on the Devices page, or set controller.slot to \"auto\".")
+            else:
+                self.message = "No controller found. Turn it on or plug it in; the app checks every second."
+        elif k == "slots":
+            self.slots = ev["slots"]
+        elif k == "battery":
+            with self._lock:
+                if self.device:
+                    self.device = {**self.device, "connection": ev["connection"], "battery": ev["battery"]}
         elif k == "error":
             self.state = "error"
             self.message = ev.get("message", "Controller error")
@@ -187,6 +224,8 @@ class ControllerManager:
             latest = self.latest
             device = dict(self.device) if self.device else None
         out = {"state": self.state, "message": self.message, "device": device, "stats": self.stats,
+               "slots": self.slots, "slot_mode": "auto" if self.logger_slot == "auto" else self.logger_slot + 1,
+               "pinned": self.pinned,
                "poll_hz_target": self.poll_hz, "disconnects": self.disconnects,
                "logger_alive": bool(self._proc and self._proc.is_alive())}
         if device:
@@ -204,9 +243,21 @@ class ControllerManager:
             return [s for s in self.recent if s[0] >= cutoff]
 
     def live_rate(self, seconds: float = 3.0) -> dict | None:
-        """Report rate over the last few seconds (only while the sticks move)."""
-        ts = [s[0] for s in self.recent_samples(seconds)]
-        return estimate_report_rate(ts, idle_gap_ms=self.idle_gap_ms, min_intervals=20)
+        """Report rate over the last few seconds (only while a stick is pushed)."""
+        samples = self.recent_samples(seconds)
+        return estimate_report_rate([s[0] for s in samples], idle_gap_ms=self.idle_gap_ms, min_intervals=20,
+                                    moving=moving_flags(samples))
+
+    def timing_between(self, t0_ns: int, t1_ns: int) -> dict:
+        """Logger timing over a test: worst gap and worst per-second p99, summed stalls and skips."""
+        # Each stats row covers the second before its t_ns.
+        rows = [s for s in list(self.stats_history) if t0_ns < s.get("t_ns", 0) <= t1_ns]
+        if not rows:
+            return {"worst_gap_ms": None, "p99_gap_ms": None, "stalls": 0, "skipped": 0, "seconds": 0}
+        return {"worst_gap_ms": round(max(s["worst_gap_ms"] for s in rows), 2),
+                "p99_gap_ms": round(max(s.get("p99_gap_ms", 0) for s in rows), 2),
+                "stalls": sum(s["stalls"] for s in rows), "skipped": sum(s.get("skipped", 0) for s in rows),
+                "seconds": len(rows)}
 
 
 class Recorder:

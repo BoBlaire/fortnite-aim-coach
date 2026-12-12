@@ -125,15 +125,30 @@ class XInput:
             ex = XINPUT_CAPABILITIES_EX()
             if self._get_caps_ex(1, slot, 0, ctypes.byref(ex)) == ERROR_SUCCESS and ex.VendorId:
                 info["vid"], info["pid"] = int(ex.VendorId), int(ex.ProductId)
-        if self._get_battery is not None:
-            b = XINPUT_BATTERY_INFORMATION()
-            if self._get_battery(slot, 0, ctypes.byref(b)) == ERROR_SUCCESS:  # 0 = BATTERY_DEVTYPE_GAMEPAD
-                kind = BATTERY_TYPES.get(b.BatteryType, "unknown")
-                info["connection"] = "wired" if kind == "wired" else "wireless" if kind in ("alkaline", "nimh") else "unknown"
-                if kind in ("alkaline", "nimh"):
-                    info["battery"] = BATTERY_LEVELS.get(b.BatteryLevel, "unknown")
+        info["connection"], info["battery"] = self.battery(slot)
         info["name"] = device_name(info["vid"], info["pid"], info["subtype"])
         return info
+
+    def battery(self, slot: int) -> tuple[str, str | None]:
+        """(connection, battery level). XInput guesses the connection from the battery type."""
+        if self._get_battery is None:
+            return "unknown", None
+        b = XINPUT_BATTERY_INFORMATION()
+        if self._get_battery(slot, 0, ctypes.byref(b)) != ERROR_SUCCESS:  # 0 = BATTERY_DEVTYPE_GAMEPAD
+            return "unknown", None
+        kind = BATTERY_TYPES.get(b.BatteryType, "unknown")
+        if kind == "wired":
+            return "wired", None
+        if kind in ("alkaline", "nimh"):
+            return "wireless", BATTERY_LEVELS.get(b.BatteryLevel, "unknown")
+        return "unknown", None
+
+
+def maybe_virtual(vid: int | None, pid: int | None) -> bool:
+    """Steam Input, ViGEm and DS4Windows present their virtual pads as an Xbox 360
+    controller (045E:028E); a pad with no ids can't be told apart either. Real Xbox 360
+    pads have the same ids, so this is "may be virtual", not "is virtual"."""
+    return vid is None or (vid, pid) == (0x045E, 0x028E)
 
 
 def device_name(vid: int | None, pid: int | None, subtype: str | None = None) -> str:

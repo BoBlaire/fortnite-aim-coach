@@ -13,8 +13,8 @@ live_hz = 60                      # live stick view updates per second
 
 [controller]
 poll_hz = 1000                    # how often the logger reads the controller
-slot = "auto"                     # "auto" or 0-3
-stall_warn_ms = 20                # a gap this long between reads is counted as a stall
+slot = "auto"                     # "auto" or 1-4 (player light). Auto skips pads that may be virtual
+stall_warn_ms = 4                 # a gap this long between reads is counted as a stall
 live_buffer_s = 30
 idle_gap_ms = 40                  # report gaps longer than this mean the sticks were still
 

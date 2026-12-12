@@ -14,8 +14,8 @@ DEFAULTS: dict = {
     "dashboard": {"host": "127.0.0.1", "port": 8788, "open_in": "edge-app", "live_hz": 60},
     "controller": {
         "poll_hz": 1000,          # how often the logger asks XInput for the state
-        "slot": "auto",           # "auto" or 0-3 (XInput player slot)
-        "stall_warn_ms": 20,      # a gap this long between polls counts as a stall
+        "slot": "auto",           # "auto" or 1-4 (the player light on the pad)
+        "stall_warn_ms": 4,       # a gap this long between polls counts as a stall
         "live_buffer_s": 30,      # recent samples kept in memory for the live view and rate checks
         "idle_gap_ms": 40,        # report gaps longer than this mean "sticks not moving", not a slow pad
     },
@@ -104,8 +104,8 @@ def _check_override(override: dict) -> None:
                 raise ConfigError(f"unknown setting {name} (known: {', '.join(DEFAULTS[section])})")
             default = DEFAULTS[section][key]
             if (section, key) == ("controller", "slot"):
-                if value != "auto" and (type(value) is not int or value not in (0, 1, 2, 3)):
-                    raise ConfigError(f"{name} must be \"auto\" or 0-3 (got {value!r})")
+                if value != "auto" and (type(value) is not int or value not in (1, 2, 3, 4)):
+                    raise ConfigError(f"{name} must be \"auto\" or 1-4, as on the pad's player light (got {value!r})")
             elif isinstance(default, bool):
                 if not isinstance(value, bool):
                     raise ConfigError(f"{name} must be true or false (got {value!r})")

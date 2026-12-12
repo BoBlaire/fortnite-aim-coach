@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__, db
 from .analysis import deadzone as dz
-from .analysis.rates import estimate_report_rate
+from .analysis.rates import estimate_report_rate, moving_flags
 from .controller.manager import ControllerManager, Recorder
 from .controller.xinput import buttons_list
 
@@ -168,6 +168,7 @@ class App:
                             release_samples=flick_samples, release_end_ns=flick_end,
                             min_releases=max(1, c["flicks"] // 2))
         result["device"] = device.get("display") or device["name"]
+        result["timing"] = self.mgr.timing_between(flick_rec.t_start if c["flicks"] else rec.t_start, rec.t_end)
         result["saved"] = False
         if result["status"] == "ok":
             result["id"] = db.save_deadzone(self.conn(), device["device_id"], result)
@@ -181,15 +182,22 @@ class App:
         samples, rec, device = self._record(c["duration_s"], "moving", "Move both sticks in fast circles.")
         ctl = self.cfg.raw["controller"]
         r = estimate_report_rate([s[0] for s in samples], ctl["idle_gap_ms"], min_intervals=c["min_reports"],
-                                 poll_hz=self.mgr.stats.get("poll_hz") or ctl["poll_hz"])
+                                 poll_hz=self.mgr.stats.get("poll_hz") or ctl["poll_hz"], moving=moving_flags(samples))
         if r is None:
             raise JobError("Too few controller reports to measure. Keep both sticks moving in circles the whole time.")
         r["poll_hz"] = round(self.mgr.stats.get("poll_hz", 0), 1)
         r["connection"] = device.get("connection")
+        r["timing"] = self.mgr.timing_between(rec.t_start, rec.t_end)
         r["id"] = db.save_rate(self.conn(), device["device_id"], device.get("connection") or "unknown", r)
         return r
 
     # -- writes -----------------------------------------------------------------------
+    def set_slot(self, body: dict) -> dict:
+        with self._job_lock:
+            if self.job and self.job["phase"] not in ("done", "error", "cancelled"):
+                return {"ok": False, "message": "Wait for the test to finish before changing the slot."}
+        return self.mgr.set_slot(body.get("slot"))
+
     def set_label(self, device_id: int, body: dict) -> dict:
         db.set_label(self.conn(), device_id, str(body.get("label", "")))
         return {"ok": True}
@@ -270,6 +278,8 @@ def make_handler(app: App):
                     if parts[2] == "cancel":
                         return self._json(app.cancel_job())
                     return self._json(app.start_job(parts[2]))
+                if parts == ["api", "slot"]:
+                    return self._json(app.set_slot(body))
                 if len(parts) == 4 and parts[:2] == ["api", "device"] and parts[3] == "label":
                     return self._json(app.set_label(int(parts[2]), body))
                 return self._json({"error": "not found"}, 404)
@@ -307,7 +317,9 @@ def make_handler(app: App):
                         last_status = now
                         snap = app.mgr.snapshot()
                         st = {"state": snap["state"], "message": snap["message"], "stats": snap["stats"],
-                              "device": snap["device"], "rate": app.mgr.live_rate() if snap["state"] == "connected" else None}
+                              "device": snap["device"], "slots": snap["slots"], "slot_mode": snap["slot_mode"],
+                              "pinned": snap["pinned"],
+                              "rate": app.mgr.live_rate() if snap["state"] == "connected" else None}
                         self.wfile.write(b"event: status\ndata: " + json.dumps(st, default=str).encode() + b"\n\n")
                     self.wfile.flush()
                     time.sleep(period)

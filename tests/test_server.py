@@ -29,6 +29,9 @@ class FakeManager:
     def live_rate(self, seconds=3.0):
         return None
 
+    def timing_between(self, t0, t1):
+        return {"worst_gap_ms": 1.2, "p99_gap_ms": 1.0, "stalls": 0, "skipped": 0, "seconds": 10}
+
 
 def make_cfg(d: Path):
     (d / "config.toml").write_text("", encoding="utf-8")
@@ -116,7 +119,7 @@ class DeadzoneJobTests(unittest.TestCase):
 
         class Rec:
             def __init__(self, t_end):
-                self.t_end = t_end
+                self.t_start, self.t_end = 0, t_end
 
         with tempfile.TemporaryDirectory() as d:
             cfg = make_cfg(Path(d))
@@ -138,3 +141,4 @@ class DeadzoneJobTests(unittest.TestCase):
         self.assertEqual(result["right"]["release_count"], 8)
         self.assertEqual(result["right"]["recommended_pct"], 6)   # 1500 raw = 4.58% + 1 -> 6
         self.assertTrue(result["saved"])
+        self.assertEqual(result["timing"]["seconds"], 10)   # F11: logger timing kept with each test

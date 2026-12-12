@@ -55,8 +55,15 @@ def cmd_probe(cfg, args) -> int:
             return 1
         d = s["device"]
         ids = f"VID {d['vid']:04X} PID {d['pid']:04X}" if d["vid"] is not None else "ids unknown"
-        print(f"Controller: {d['name']} ({ids}), slot {d['slot']}, {d['connection']}"
+        print(f"Controller: {d['name']} ({ids}), slot {d['slot'] + 1}, {d['connection']}"
               + (f", battery {d['battery']}" if d["battery"] else ""))
+        for p in s["slots"]:
+            if p["slot"] != d["slot"]:
+                pids = f"VID {p['vid']:04X} PID {p['pid']:04X}" if p["vid"] is not None else "ids unknown"
+                print(f"  Also in slot {p['slot'] + 1}: {p['name']} ({pids})"
+                      + (" - may be virtual (Steam Input, DS4Windows...)" if p["maybe_virtual"] else ""))
+        if d["vid"] is None or (d["vid"], d["pid"]) == (0x045E, 0x028E):
+            print("  This one may be virtual (Steam Input, DS4Windows...): its values are after their deadzone.")
         print("Move the sticks. Values are raw (-32768..32767), no deadzone applied.\n")
         end = time.time() + args.seconds
         while time.time() < end:

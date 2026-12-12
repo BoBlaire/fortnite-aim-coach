@@ -42,6 +42,23 @@ MIGRATIONS: list[str] = [
         median_hz REAL, fast_hz REAL, reports INTEGER, poll_hz REAL
     );
     """,
+    # 2: review Batch 4 - one row per model even without ids (merge old duplicates first),
+    #    and rate tests keep whether the rate was only a lower bound, plus logger timing
+    """
+    UPDATE deadzone_tests SET device_id = (
+        SELECT MIN(d2.id) FROM devices d1 JOIN devices d2
+          ON d2.backend = d1.backend AND d2.vid IS d1.vid AND d2.pid IS d1.pid
+        WHERE d1.id = deadzone_tests.device_id);
+    UPDATE rate_tests SET device_id = (
+        SELECT MIN(d2.id) FROM devices d1 JOIN devices d2
+          ON d2.backend = d1.backend AND d2.vid IS d1.vid AND d2.pid IS d1.pid
+        WHERE d1.id = rate_tests.device_id);
+    DELETE FROM devices WHERE id NOT IN (
+        SELECT MIN(id) FROM devices GROUP BY backend, IFNULL(vid, -1), IFNULL(pid, -1));
+    CREATE UNIQUE INDEX devices_model ON devices (backend, IFNULL(vid, -1), IFNULL(pid, -1));
+    ALTER TABLE rate_tests ADD COLUMN at_least INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE rate_tests ADD COLUMN details TEXT;
+    """,
 ]
 
 
@@ -88,17 +105,16 @@ def init_db(path: Path) -> sqlite3.Connection:
 
 # -- devices -----------------------------------------------------------------------
 def upsert_device(conn, backend: str, vid: int | None, pid: int | None, name: str, connection: str) -> int:
+    """One row per model (backend + vendor id + product id; pads without ids share one).
+    A single statement, so two threads can't both insert the same model."""
     now = time.time()
     with conn:
-        row = conn.execute("SELECT id FROM devices WHERE backend = ? AND vid IS ? AND pid IS ?",
-                           (backend, vid, pid)).fetchone()
-        if row:
-            conn.execute("UPDATE devices SET last_seen = ?, connection = ?, name = ? WHERE id = ?",
-                         (now, connection, name, row["id"]))
-            return row["id"]
-        cur = conn.execute("INSERT INTO devices (backend, vid, pid, name, connection, first_seen, last_seen) "
-                           "VALUES (?, ?, ?, ?, ?, ?, ?)", (backend, vid, pid, name, connection, now, now))
-        return cur.lastrowid
+        return conn.execute(
+            "INSERT INTO devices (backend, vid, pid, name, connection, first_seen, last_seen) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (backend, IFNULL(vid, -1), IFNULL(pid, -1)) DO UPDATE SET "
+            "last_seen = excluded.last_seen, connection = excluded.connection, name = excluded.name "
+            "RETURNING id", (backend, vid, pid, name, connection, now, now)).fetchone()[0]
 
 
 def device_display_name(row) -> str:
@@ -128,7 +144,8 @@ def set_label(conn, device_id: int, label: str) -> None:
 def save_deadzone(conn, device_id: int, result: dict) -> int:
     L, R = result["left"], result["right"]
     details = {"left": L, "right": R, "warnings": result.get("warnings", []), "points": result.get("points", {}),
-               "note": result.get("note"), "flick_phase": result.get("flick_phase", False)}
+               "note": result.get("note"), "flick_phase": result.get("flick_phase", False),
+               "timing": result.get("timing")}
     with conn:
         cur = conn.execute(
             "INSERT INTO deadzone_tests (device_id, created_at, duration_s, reports, status, "
@@ -162,12 +179,19 @@ def latest_deadzone(conn, device_id: int) -> dict | None:
 # -- report-rate tests ----------------------------------------------------------------
 def save_rate(conn, device_id: int, connection: str, r: dict) -> int:
     with conn:
-        cur = conn.execute("INSERT INTO rate_tests (device_id, created_at, connection, median_hz, fast_hz, reports, poll_hz) "
-                           "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                           (device_id, time.time(), connection, r["median_hz"], r["fast_hz"], r["reports"], r.get("poll_hz")))
+        details = {k: r[k] for k in ("intervals", "active_s", "median_gap_ms", "timing") if k in r}
+        cur = conn.execute("INSERT INTO rate_tests (device_id, created_at, connection, median_hz, fast_hz, reports, "
+                           "poll_hz, at_least, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (device_id, time.time(), connection, r["median_hz"], r["fast_hz"], r["reports"],
+                            r.get("poll_hz"), int(bool(r.get("at_least"))), json.dumps(details)))
         return cur.lastrowid
 
 
 def rate_history(conn, device_id: int, limit: int = 50) -> list[dict]:
-    return [dict(r) for r in conn.execute(
-        "SELECT * FROM rate_tests WHERE device_id = ? ORDER BY created_at DESC LIMIT ?", (device_id, limit))]
+    out = []
+    for r in conn.execute("SELECT * FROM rate_tests WHERE device_id = ? ORDER BY created_at DESC LIMIT ?",
+                          (device_id, limit)):
+        item = dict(r)
+        item["details"] = json.loads(item["details"] or "{}")
+        out.append(item)
+    return out

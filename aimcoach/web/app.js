@@ -220,6 +220,13 @@ function countRing(remaining, total, label, rec) {
     <text x="90" y="98" text-anchor="middle">${Math.ceil(remaining)}</text><text class="sub" x="90" y="124" text-anchor="middle">${esc(label)}</text></svg>`;
 }
 
+// Logger timing: the 99th-percentile and worst gap between reads, stalls and possibly skipped reports.
+function loggerFoot(t) {
+  const bad = [t.stalls ? `${t.stalls} stall${t.stalls > 1 ? "s" : ""}` : "", t.skipped ? `${t.skipped} possibly skipped` : ""].filter(Boolean);
+  const gaps = t.p99_gap_ms != null ? `gaps: 99% under ${t.p99_gap_ms.toFixed(1)} ms, worst ${t.worst_gap_ms.toFixed(1)} ms` : `longest gap ${t.worst_gap_ms.toFixed(1)} ms`;
+  return gaps + (bad.length ? ` · <span class="warn-ink">${bad.join(", ")}</span>` : "");
+}
+
 // ---------------------------------------------------------------- devices view
 async function viewDevices(root) {
   setCrumbs(`<h1>Devices</h1><span class="sub">The controller the coach reads, live</span>`);
@@ -228,6 +235,7 @@ async function viewDevices(root) {
   root.innerHTML = `<div class="page">
     <div class="hero four" id="dev-hero"></div>
     <div id="dev-note"></div>
+    <div id="dev-slots"></div>
     <section class="panel">
       <div class="panel-head"><h2>Live sticks</h2>
         <div class="seg" id="zoom"><button data-z="1">Full</button><button data-z="5">5×</button><button data-z="20">20×</button></div></div>
@@ -245,7 +253,7 @@ async function viewDevices(root) {
     </section>
     <div class="two" style="margin-top:18px">
       <section class="panel"><div class="panel-head"><h2>Report rate test</h2><span class="hint">How often the pad sends new values</span></div><div id="rate-box"></div></section>
-      <section class="panel"><div class="panel-head"><h2>Controllers seen</h2><span class="hint">Name them so the drift history is easy to read</span></div><div id="dev-list"></div></section>
+      <section class="panel"><div class="panel-head"><h2>Controllers seen</h2><span class="hint">One entry per model (vendor and product id): two identical pads share one entry and one drift history</span></div><div id="dev-list"></div></section>
     </div></div>`;
   // The router moves these nodes out of root into the view, so keep a handle on the page itself.
   const page = root.firstElementChild;
@@ -262,14 +270,39 @@ async function viewDevices(root) {
         <div class="stat-foot">${d ? `${fmt.ids(d)} · slot ${d.slot + 1}` : gone}</div></div>
       <div class="stat"><div class="stat-label">Connection</div><div class="stat-value md">${d ? cap(d.connection) : "–"}</div>
         <div class="stat-foot">${d && d.battery ? `Battery ${esc(d.battery)}` : d && d.connection === "wired" ? "USB" : ""}</div></div>
-      <div class="stat"><div class="stat-label">Report rate</div><div class="stat-value">${rate ? fmt.hz(rate.median_hz) : "–"}<span class="stat-unit">Hz</span></div>
-        <div class="stat-foot">${rate ? "live, while the sticks move" : "move a stick to measure"}${last ? ` · test: ${fmt.hz(last.median_hz)} Hz` : ""}</div></div>
+      <div class="stat"><div class="stat-label">Report rate</div><div class="stat-value">${rate ? (rate.at_least ? "≥" : "") + fmt.hz(rate.median_hz) : "–"}<span class="stat-unit">Hz</span></div>
+        <div class="stat-foot">${rate ? "live, while a stick is pushed" : "push a stick to measure"}${last ? ` · test: ${last.at_least ? "≥" : ""}${fmt.hz(last.median_hz)} Hz` : ""}</div></div>
       <div class="stat"><div class="stat-label">Logger</div><div class="stat-value">${stats.poll_hz ? fmt.hz(stats.poll_hz) : "–"}<span class="stat-unit">reads/s</span></div>
-        <div class="stat-foot">${stats.poll_hz ? (stats.stalls ? `<span class="warn-ink">${stats.stalls} stall${stats.stalls > 1 ? "s" : ""} last second</span>` : `longest gap ${stats.worst_gap_ms.toFixed(1)} ms`) : ""}</div></div>`;
+        <div class="stat-foot">${stats.poll_hz ? loggerFoot(stats) : ""}</div></div>`;
     const note = s.state === "connected" ? (s.device.connection === "wireless" && rate && rate.median_hz < 200
-      ? callout("info", `<b>Bluetooth sends about ${fmt.hz(rate.median_hz)} reports a second.</b> That's enough to score aim, but a USB cable gives the analysis more detail if you want it.`) : "")
+      ? callout("info", `<b>Wireless: about ${fmt.hz(rate.median_hz)} reports a second.</b> That's enough to score aim, but a USB cable gives the analysis more detail if you want it.`) : "")
       : callout("warn", `<b>${esc(s.message || "No controller.")}</b>`);
     $("#dev-note", page).innerHTML = note ? `<div style="margin-bottom:18px">${note}</div>` : "";
+    slotsBox(s);
+  };
+  // Every pad XInput sees. Steam Input, ViGEm and DS4Windows present virtual pads as an
+  // Xbox 360 controller, so the app may otherwise read a copy that has passed through them.
+  const slotsBox = s => {
+    const slots = s.slots || [], cur = s.state === "connected" && s.device ? s.device.slot : null;
+    const box = $("#dev-slots", page);
+    if (slots.length < 2 && !s.pinned && !(slots[0] && slots[0].maybe_virtual)) { box.innerHTML = ""; box.dataset.html = ""; return; }
+    const html = `<section class="panel" style="margin-bottom:18px"><div class="panel-head"><h2>Controller slots</h2>
+        <span class="hint">${s.pinned ? `Pinned to slot ${s.slot_mode} until the app restarts. To keep it, set controller.slot in config.toml.` : "Auto: the first pad that isn't possibly virtual"}</span></div>
+      <table class="plain"><tr><th>Slot</th><th>Controller</th><th></th></tr>
+      ${slots.map(p => `<tr><td>${p.slot + 1}</td><td>${esc(p.name)} <span class="small muted">· ${fmt.ids(p)}</span>
+          ${p.maybe_virtual ? `<div class="small warn-ink">May be virtual (Steam Input, DS4Windows or similar use these ids). Values from a virtual pad have already been through its own deadzone.</div>` : ""}</td>
+        <td class="n">${p.slot === cur ? `<b>Reading this one</b>` : `<button class="btn btn-ghost" data-slot="${p.slot + 1}">Use this one</button>`}</td></tr>`).join("")}</table>
+      ${s.pinned ? `<button class="btn btn-ghost" data-slot="auto" style="margin-top:10px">Back to auto</button>` : ""}</section>`;
+    if (box.dataset.html !== html) { box.innerHTML = html; box.dataset.html = html; }  // redraw only on change, so clicks land
+  };
+  $("#dev-slots", page).onclick = async ev => {
+    const b = ev.target.closest("[data-slot]");
+    if (!b) return;
+    const v = b.dataset.slot;
+    try {
+      const r = await post("slot", { slot: v === "auto" ? "auto" : +v });
+      toast(r.ok ? (v === "auto" ? "Back to auto." : `Reading slot ${v}.`) : esc(r.message || "Couldn't change the slot."));
+    } catch (e) { toast(`Couldn't change the slot: ${esc(e.message)}`, 7000); }
   };
   hero(st);
 
@@ -291,7 +324,7 @@ async function viewDevices(root) {
     $("#rate-box", page).innerHTML = `<p class="muted small" style="margin:0 0 12px">Press Start, then move both sticks in fast circles for ${st.config.rate_test.duration_s} seconds. The pad only sends new values when something moves, so the sticks have to keep moving.</p>
       <button class="btn btn-primary" id="rate-go">${ICON.pulse}Measure report rate</button>
       ${hist.length ? `<table class="plain" style="margin-top:14px"><tr><th>When</th><th>Connection</th><th class="n">Rate</th><th class="n">Fastest</th></tr>
-        ${hist.slice(0, 6).map(r => `<tr><td>${fmt.dt(r.created_at)}</td><td>${cap(r.connection)}</td><td class="n">${fmt.hz(r.median_hz)} Hz</td><td class="n">${fmt.hz(r.fast_hz)} Hz</td></tr>`).join("")}</table>` : ""}`;
+        ${hist.slice(0, 6).map(r => `<tr><td>${fmt.dt(r.created_at)}</td><td>${cap(r.connection)}</td><td class="n">${r.at_least ? "≥" : ""}${fmt.hz(r.median_hz)} Hz</td><td class="n">${fmt.hz(r.fast_hz)} Hz</td></tr>`).join("")}</table>` : ""}`;
     $("#rate-go", page).onclick = startRate;
   };
   const startRate = async () => {
@@ -341,7 +374,8 @@ async function viewDevices(root) {
     cleanup() { cancelAnimationFrame(raf); },
     onStatus(s) {
       const prevId = st.device && st.device.device_id;
-      Object.assign(st, { state: s.state, message: s.message, device: s.device, stats: s.stats, rate: s.rate });
+      Object.assign(st, { state: s.state, message: s.message, device: s.device, stats: s.stats, rate: s.rate,
+        slots: s.slots, slot_mode: s.slot_mode, pinned: s.pinned });
       hero(st);
       if (s.device && s.device.device_id !== prevId) route(true);
     },
@@ -408,6 +442,7 @@ async function viewDeadzone(root, arg) {
     const warn = r.warnings.map(w => callout(r.status === "moved" ? "warn" : "info", esc(w))).join("");
     const head = r.status === "ok"
       ? callout("info", `<b>Saved for ${esc(r.device)}.</b> ${r.reports.toLocaleString()} reports in ${r.duration_s} s.`) + (r.note ? callout("info", esc(r.note)) : "")
+        + (r.timing && r.timing.seconds ? callout("info", `Logger during the test: ${loggerFoot(r.timing)}${r.timing.skipped ? ". Skipped reports may be normal for your pad: compare with a run where nothing else was running." : ""}`) : "")
       : callout("warn", "<b>Not saved: the controller wasn't resting.</b>");
     $("#dz-result", page).innerHTML = `<div class="callouts">${head}${warn}</div>
       ${r.status === "ok" ? `<div class="result-grid">${card("Left", r.left, r.points.left, css("--s-left"))}${card("Right", r.right, r.points.right, css("--s-right"))}</div>` : ""}`;
@@ -451,7 +486,7 @@ async function viewDeadzone(root, arg) {
       const t = tests.find(x => x.id === +tr.dataset.t);
       const L = { ...t.details.left }, R = { ...t.details.right };
       showResult({ status: t.status, device: t.device, reports: t.reports, duration_s: t.duration_s, left: L, right: R,
-        points: t.details.points || {}, warnings: t.details.warnings || [], note: t.details.note });
+        points: t.details.points || {}, warnings: t.details.warnings || [], note: t.details.note, timing: t.details.timing });
       $("#view").scrollTo({ top: 0, behavior: "smooth" });
     };
   };

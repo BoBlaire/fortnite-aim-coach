@@ -59,12 +59,34 @@ sticks as raw values (-32768..32767, no deadzone applied).
 
 Timestamps come from `time.perf_counter_ns()` (Windows QueryPerformanceCounter),
 which every process on the PC shares, so screen frames in Milestone 2 line up
-with controller samples. A sample's time is when the logger saw the change: at
-most one poll (1 ms) after the pad sent it.
+with controller samples. A sample's time is when the logger saw the change. That
+is after the pad's own delay, the Bluetooth or USB link and the driver (several
+ms over Bluetooth), plus up to one gap between reads. Gaps are usually about
+1 ms, but grow when the PC is busy (5–8 ms measured with every core loaded).
 
-The logger also reports its own achieved read rate and any stalls (gaps between
-reads longer than `controller.stall_warn_ms`). If the controller disappears it
-reports a disconnect and looks for it again every second.
+Once a second the logger reports how it is keeping up: reads per second, the gap
+between reads that 99% stay under and the worst one, stalls (gaps longer than
+`controller.stall_warn_ms`, 4 ms) and "possibly skipped" reports (the packet
+number jumped by more than 1 between two reads). Microsoft only promises the
+packet number changes when the state does, not by how much, so check what's
+normal for your pad on a quiet PC before reading anything into skips. Each
+deadzone and rate test keeps this summary for its own seconds. If the controller
+disappears it reports a disconnect and looks for it again every second. The
+battery level is re-read once a minute.
+
+**Which controller:** slots are numbered 1–4, as on the pad's player light, in
+`config.toml`, `aim probe` and the dashboard. In "auto" the logger reads the
+first pad that isn't possibly virtual. Steam Input, ViGEm and DS4Windows present
+their virtual pads as an Xbox 360 controller (045E:028E), and their values have
+already been through their own deadzone, so a pad with those ids, or with no
+ids, is flagged "may be virtual". Real Xbox 360 pads have the same ids. When
+more than one pad is connected, or the one being read may be virtual, the Devices
+page lists every slot and lets you pick one until the app restarts. To keep a
+choice, set `controller.slot`.
+
+**One entry per model:** a "controller" in the app is a model (vendor and
+product id), not one physical pad. Two identical pads share one entry and one
+drift history, and so do all pads that report no ids.
 
 If the logger process itself stops unexpectedly, the app logs why (with the
 error's traceback in `data/logs/aimcoach.log`) and starts it again after 1, 2,
@@ -76,16 +98,20 @@ stops the logger.
 ### Report rate ("polling rate")
 
 XInput only delivers a new packet when something changes, so a resting pad sends
-nothing. The rate is measured while the sticks move: gaps longer than
+nothing, and a stick resting slightly off centre sends only when its wobble
+changes the value (which would read as half the rate). The rate is therefore
+measured only between reports where a stick is pushed past 15%; gaps longer than
 `idle_gap_ms` (40 ms) are ignored, and
 
 ```
 rate = 1 / median(gap between reports)
 ```
 
-"Fastest" uses the 10th-percentile gap. A pad faster than half the logger's
-rate is shown as "at least". Bluetooth Xbox pads usually come out around
-125–130 Hz. USB is usually faster.
+"Fastest" uses the 10th-percentile gap (with 1 ms reads it mostly shows that
+rounding). A pad faster than half the logger's rate is shown as "≥" (at least),
+and that is saved with the test. Wireless Xbox pads usually come out around
+125–130 Hz. USB is usually faster. The app calls a pad "wireless" when XInput
+reports a battery; it can't tell Bluetooth from the Xbox Wireless Adapter.
 
 ### Deadzone test
 
