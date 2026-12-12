@@ -13,6 +13,10 @@ Date: 2026-12-12. Reviewed version: 0.1.0 (Milestone 1 of 6). No code was change
 
 ---
 
+## Progress
+
+- **Batch 1 (reliability core): done 2026-12-12.** F1, F2, F7, F10, F23, F24 fixed, each with a test that failed first (`tests/test_controller.py`, 8 tests). Found on the way: a logger child killed while waiting on the shared stop event left that event's lock held, so the next `stop()` hung; each child now gets its own event. Full suite 31/31. Live check without a pad: 2 min of 6 threads polling `/api/status` (12,695 requests, all 200, no server errors); after the server was stopped no logger process was left. The 2-minute run with the controller is still to do (pad was off).
+
 ## 1. Summary: the top 5
 
 1. **The passive rules hold.** Nothing in the code sends input, emulates or passes through a controller, touches Fortnite's process, memory or files, draws an overlay or runs macros. The only Windows calls are XInput *Get* calls, including the read-only ordinal 108 for vendor and product ids. Both audits searched for `XInputSetState`, `SendInput`, ViGEm, HID writes, `OpenProcess`, memory access, hooks and Fortnite paths, and found none. There is no Critical finding. One related item: the logger process can outlive the app after a hard kill (finding F7), which goes against "no background process", so it is fixed in Batch 1.

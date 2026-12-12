@@ -66,6 +66,13 @@ The logger also reports its own achieved read rate and any stalls (gaps between
 reads longer than `controller.stall_warn_ms`). If the controller disappears it
 reports a disconnect and looks for it again every second.
 
+If the logger process itself stops unexpectedly, the app logs why (with the
+error's traceback in `data/logs/aimcoach.log`) and starts it again after 1, 2,
+5, 10 and 30 s; after five failed restarts the dashboard says so. The logger
+also exits on its own if the main process is killed, so nothing is left running
+in the background. Ctrl+C in the terminal stops the main process, which then
+stops the logger.
+
 ### Report rate ("polling rate")
 
 XInput only delivers a new packet when something changes, so a resting pad sends

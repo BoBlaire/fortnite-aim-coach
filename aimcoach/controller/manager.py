@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import multiprocessing as mp
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -15,6 +16,9 @@ from ..analysis.rates import estimate_report_rate
 from . import logger as logger_proc
 
 log = logging.getLogger("controller")
+
+RESTART_DELAYS_S = (1, 2, 5, 10, 30)  # backoff between restarts of a logger that died; then give up
+STABLE_S = 60                         # a logger that ran this long resets the restart count
 
 
 class ControllerManager:
@@ -34,24 +38,41 @@ class ControllerManager:
         self._lock = threading.Lock()
         self._listeners: list = []
         self._proc = None
-        self._stop = None
+        self._stop = None                       # the current child's stop event (one per child)
+        self._stopping = threading.Event()      # set when the app stops the logger
+        self._restarts = 0
+        self._fatal = False
+        # One connection, used by the reader thread and by dashboard request threads:
+        # sqlite3 connections must not be used by two threads at once, hence the lock.
         self._db = db.connect(cfg.db_path)
+        self._db_lock = threading.Lock()
 
     # -- lifecycle -------------------------------------------------------------------
     def start(self) -> None:
+        self._stopping.clear()
+        self._spawn()
+
+    def _spawn(self) -> None:
         ctx = mp.get_context("spawn")
         recv, send = ctx.Pipe(duplex=False)
+        # A fresh event per child: a child killed while inside stop_event.wait() leaves
+        # that event's internal lock held, and set() on it would then block forever.
         self._stop = ctx.Event()
         c = self.cfg.raw["controller"]
         self._proc = ctx.Process(target=logger_proc.run, name="aimcoach-controller-logger", daemon=True,
                                  args=(send, self._stop, self.poll_hz, c["slot"], c["stall_warn_ms"]))
         self._proc.start()
+        self._spawned_at = time.monotonic()
         send.close()  # the child holds the only send end, so recv() ends when the child exits
         threading.Thread(target=self._reader, args=(recv,), name="controller-reader", daemon=True).start()
 
     def stop(self) -> None:
+        self._stopping.set()
         if self._stop is not None:
-            self._stop.set()
+            # Never block shutdown on the child's event (see _spawn).
+            t = threading.Thread(target=self._stop.set, daemon=True)
+            t.start()
+            t.join(1)
         if self._proc is not None:
             self._proc.join(timeout=2)
             if self._proc.is_alive():
@@ -83,31 +104,60 @@ class ControllerManager:
             try:
                 kind, payload = conn.recv()
             except (EOFError, OSError):
-                if self._stop is not None and self._stop.is_set():
-                    return  # we asked it to stop
-                if self.state != "error":
-                    self.state = "error"
-                    self.message = "The controller logger stopped. Restart the app."
-                    log.error(self.message)
-                self._notify("event", {"kind": "logger_stopped"})
+                self._logger_ended()
                 return
-            if kind == "samples":
-                with self._lock:
-                    self.recent.extend(payload)
-                    self.latest = payload[-1]
-                self._notify("samples", payload)
-            elif kind == "stats":
-                self.stats = payload
-            elif kind == "event":
-                self._on_event(payload)
-                self._notify("event", payload)
+            # One bad message must never kill this thread: if it died, the dashboard
+            # would show frozen values and the logger would block on a full pipe.
+            try:
+                self._handle(kind, payload)
+            except Exception as e:  # noqa: BLE001 - shown on the dashboard and logged
+                log.exception("handling a controller %s message failed", kind)
+                self.state = "error"
+                self.message = f"Controller data couldn't be handled ({type(e).__name__}: {e})."
+                if isinstance(e, sqlite3.Error):
+                    self.message = f"The controller couldn't be saved in the database ({e})."
+
+    def _handle(self, kind, payload) -> None:
+        if kind == "samples":
+            with self._lock:
+                self.recent.extend(payload)
+                self.latest = payload[-1]
+            self._notify("samples", payload)
+        elif kind == "stats":
+            self.stats = payload
+        elif kind == "event":
+            self._on_event(payload)
+            self._notify("event", payload)
+
+    def _logger_ended(self) -> None:
+        """The pipe closed: either we stopped the logger, or it died."""
+        if self._stopping.is_set():
+            return  # we asked it to stop
+        self._notify("event", {"kind": "logger_stopped"})
+        if time.monotonic() - self._spawned_at >= STABLE_S:
+            self._restarts = 0
+        if self._fatal or self._restarts >= len(RESTART_DELAYS_S):
+            if self.state != "error" or not self.message:
+                self.message = "The controller logger stopped. Restart the app."
+            self.state = "error"
+            log.error("controller logger stopped for good: %s", self.message)
+            return
+        delay = RESTART_DELAYS_S[self._restarts]
+        self._restarts += 1
+        log.warning("controller logger stopped; restarting in %s s (restart %s)", delay, self._restarts)
+        self.state = "starting"
+        self.message = "The controller logger stopped and is being restarted."
+        if self._stopping.wait(delay):
+            return  # the app is shutting down
+        self._spawn()
 
     def _on_event(self, ev: dict) -> None:
         k = ev["kind"]
         if k == "connected":
             info = {key: v for key, v in ev.items() if key != "kind"}
-            info["device_id"] = db.upsert_device(self._db, info["backend"], info["vid"], info["pid"],
-                                                 info["name"], info["connection"])
+            with self._db_lock:
+                info["device_id"] = db.upsert_device(self._db, info["backend"], info["vid"], info["pid"],
+                                                     info["name"], info["connection"])
             with self._lock:
                 self.device = info
                 self.recent.clear()
@@ -128,7 +178,8 @@ class ControllerManager:
         elif k == "error":
             self.state = "error"
             self.message = ev.get("message", "Controller error")
-            log.error(self.message)
+            self._fatal = bool(ev.get("fatal", True))
+            log.error("%s%s", self.message, "\n" + ev["traceback"] if ev.get("traceback") else "")
 
     # -- reading ---------------------------------------------------------------------------
     def snapshot(self) -> dict:
@@ -139,7 +190,9 @@ class ControllerManager:
                "poll_hz_target": self.poll_hz, "disconnects": self.disconnects,
                "logger_alive": bool(self._proc and self._proc.is_alive())}
         if device:
-            row = self._db.execute("SELECT label, name FROM devices WHERE id = ?", (device["device_id"],)).fetchone()
+            with self._db_lock:
+                row = self._db.execute("SELECT label, name FROM devices WHERE id = ?",
+                                       (device["device_id"],)).fetchone()
             if row:
                 device["display"] = row["label"] or row["name"]
         out["latest"] = latest
@@ -171,17 +224,28 @@ class Recorder:
     def __call__(self, kind, payload):
         with self._lock:
             if kind == "samples":
+                before = [s for s in payload if s[0] < self.t_start]
+                if before:
+                    # Made before start() but still in the pipe: newer than mgr.latest was,
+                    # so it is the real starting state.
+                    first = (self.t_start,) + tuple(before[-1][1:])
+                    if self.samples and self.samples[0][0] == self.t_start:
+                        self.samples[0] = first
+                    else:
+                        self.samples.insert(0, first)
                 self.samples.extend(s for s in payload if s[0] >= self.t_start)
             elif kind == "event" and payload.get("kind") in ("disconnected", "logger_stopped", "error"):
                 self.dropped = True
 
     def start(self) -> None:
-        self.t_start = time.perf_counter_ns()
+        # Under the manager's lock, so no batch can slip in between reading `latest`
+        # and starting to listen; every sample already delivered is older than t_start.
         with self.mgr._lock:
+            self.t_start = time.perf_counter_ns()
             if self.mgr.latest is not None:
                 # Re-stamp the current state as the starting sample (it is still true now).
                 self.samples.append((self.t_start,) + tuple(self.mgr.latest[1:]))
-        self.mgr.add_listener(self)
+            self.mgr._listeners.append(self)
 
     def stop(self) -> list[tuple]:
         self.t_end = time.perf_counter_ns()
