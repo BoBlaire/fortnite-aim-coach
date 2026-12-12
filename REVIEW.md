@@ -34,7 +34,7 @@ Date: 2026-12-12. Reviewed version: 0.1.0 (Milestone 1 of 6). No code was change
   | CPU | 37% of one core | 38% of one core |
   | dxcam warnings | 2 × access lost (0x887A0026), recovered by itself | none |
 
-  **Gate 1 passed in both modes.** The F5 worry that exclusive-fullscreen frames might not reach Desktop Duplication didn't happen on this PC. Borderless is the better choice for Milestone 2: the same frame rate, no missed frames, and no access-lost recoveries. Those recoveries most likely came from the display-mode switch when alt-tabbing into exclusive Fullscreen; the tool doesn't log when a warning happens, so that isn't confirmed. Still to hear from the owner: the Frame Rate Limit and V-Sync settings (156/s against a limit of 165 would mean nearly every frame was caught), and whether the game or Easy Anti-Cheat showed any message.
+  **Gate 1 passed in both modes.** The F5 worry that exclusive-fullscreen frames might not reach Desktop Duplication didn't happen on this PC. Borderless is the better choice for Milestone 2: the same frame rate, no missed frames, and no access-lost recoveries. Those recoveries most likely came from the display-mode switch when alt-tabbing into exclusive Fullscreen; the tool doesn't log when a warning happens, so that isn't confirmed. Owner's settings during the runs: Frame Rate Limit 165, V-Sync off. Neither Fortnite nor Easy Anti-Cheat showed any message. 156/s is 95% of the limit. The game's own frame rate wasn't measured, so we can't tell how much of the remaining 5% is frames the game never drew (it may not hold 165 in that map) and how much is frames the capture missed. Windows reported only 0–3 missed frames.
 
 ## 1. Summary: the top 5
 
