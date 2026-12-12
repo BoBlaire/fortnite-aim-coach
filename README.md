@@ -15,7 +15,9 @@ test, deadzone test).
   no overlay, no files in Fortnite's folders.
 - Feedback only appears in the dashboard after a test or session, never in game.
 - The dashboard listens on `127.0.0.1` only (the app refuses to start with any
-  other address in `config.toml`) and nothing is uploaded.
+  other address in `config.toml`) and nothing is uploaded. It only accepts
+  requests addressed to this PC's own names, its pages may not be shown inside
+  another site, and they load nothing but the app's own files.
 - It runs only when you start it. No auto-start, no background service.
 
 ## Setup
@@ -31,7 +33,13 @@ in `aimcoach/web/vendor/`.
 ```
 
 Opens the dashboard in its own window at http://127.0.0.1:8788/. Closing the
-window or pressing Ctrl+C in the terminal stops everything.
+window (the app stops about 10 s after the last dashboard page closes, so a
+reload doesn't count) or pressing Ctrl+C in the terminal stops everything. If
+the aim coach is already running, `aim serve` opens its page instead. If another
+program is using port 8788, it says so and stops; set `dashboard.port`.
+A test keeps running if you switch pages or themes, and its result shows when
+you come back to its page. If the dashboard loses contact with the app for about
+5 s, it says so instead of waiting forever.
 
 ```powershell
 .\aim probe 30

@@ -30,6 +30,28 @@ log = logging.getLogger("dashboard")
 WEB = Path(__file__).resolve().parent / "web"
 
 
+MAX_BODY = 64 * 1024          # POST bodies are tiny JSON objects
+WINDOW_GRACE_S = 10           # the dashboard window counts as closed after this long with no page open
+SECURITY_HEADERS = {
+    # Only this app's own files; nothing may frame the dashboard. Inline styles stay
+    # allowed because the page builds its layout with style attributes.
+    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                               "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
+SERVER_ERROR = "Something went wrong. The details are in data/logs/aimcoach.log."
+
+
+class HTTPError(Exception):
+    """A request the server refuses: status and a message for the page."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
 class JobError(Exception):
     pass
 
@@ -42,6 +64,31 @@ class App:
         self._job_lock = threading.Lock()
         self.job: dict | None = None
         self._cancel = threading.Event()
+        # Open dashboard pages (each holds one /api/live stream), to tell when the window closed.
+        self._clients_lock = threading.Lock()
+        self._clients = 0
+        self._seen_client = False
+        self._gone_at: float | None = None
+
+    def client_joined(self, now: float | None = None) -> None:
+        with self._clients_lock:
+            self._clients += 1
+            self._seen_client = True
+            self._gone_at = None
+
+    def client_left(self, now: float | None = None) -> None:
+        with self._clients_lock:
+            self._clients = max(0, self._clients - 1)
+            if self._clients == 0:
+                self._gone_at = time.monotonic() if now is None else now
+
+    def window_gone(self, now: float | None = None, grace: float = WINDOW_GRACE_S) -> bool:
+        """True once a page has been open and none has been for `grace` seconds
+        (a reload reconnects within a second or two)."""
+        now = time.monotonic() if now is None else now
+        with self._clients_lock:
+            return self._seen_client and self._clients == 0 and self._gone_at is not None \
+                and now - self._gone_at >= grace
 
     def conn(self):
         """This thread's own connection (sqlite3 connections mustn't be shared)."""
@@ -199,7 +246,10 @@ class App:
         return self.mgr.set_slot(body.get("slot"))
 
     def set_label(self, device_id: int, body: dict) -> dict:
-        db.set_label(self.conn(), device_id, str(body.get("label", "")))
+        if not isinstance(body.get("label", ""), str):
+            raise HTTPError(400, "The name must be text.")
+        if not db.set_label(self.conn(), device_id, body.get("label", "")):
+            raise HTTPError(404, "No such controller.")
         return {"ok": True}
 
 
@@ -235,8 +285,13 @@ def make_handler(app: App):
             finally:
                 app.close_conn()  # each connection is served by its own thread, which ends here
 
+        def _security_headers(self):
+            for k, v in SECURITY_HEADERS.items():
+                self.send_header(k, v)
+
         def _send(self, status, body: bytes, ctype: str, cache: bool = False):
             self.send_response(status)
+            self._security_headers()
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "max-age=3600" if cache else "no-store")
@@ -261,9 +316,31 @@ def make_handler(app: App):
                 return self._static(u.path)
             except (BrokenPipeError, ConnectionResetError):
                 return None
-            except Exception as e:  # noqa: BLE001
+            except HTTPError as e:
+                return self._json({"error": str(e)}, e.status)
+            except Exception:  # noqa: BLE001 - logged; the page gets a plain message
                 log.exception("request failed: %s", self.path)
-                return self._json({"error": str(e)}, 500)
+                return self._json({"error": SERVER_ERROR}, 500)
+
+        def _body(self) -> dict:
+            raw = self.headers.get("Content-Length") or "0"
+            try:
+                n = int(raw)
+            except ValueError:
+                raise HTTPError(400, "Bad Content-Length.") from None
+            if n < 0:
+                raise HTTPError(400, "Bad Content-Length.")
+            if n > MAX_BODY:
+                raise HTTPError(413, "Request too large.")
+            if n == 0:
+                return {}
+            try:
+                body = json.loads(self.rfile.read(n))
+            except (ValueError, UnicodeDecodeError):
+                raise HTTPError(400, "The request isn't valid JSON.") from None
+            if not isinstance(body, dict):
+                raise HTTPError(400, "The request must be a JSON object.")
+            return body
 
         def do_POST(self):
             if not self._host_ok():
@@ -272,8 +349,7 @@ def make_handler(app: App):
                 return self._json({"error": "forbidden"}, 403)
             parts = [p for p in urlparse(self.path).path.split("/") if p]
             try:
-                n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                body = self._body()
                 if len(parts) == 3 and parts[:2] == ["api", "job"]:
                     if parts[2] == "cancel":
                         return self._json(app.cancel_job())
@@ -281,15 +357,26 @@ def make_handler(app: App):
                 if parts == ["api", "slot"]:
                     return self._json(app.set_slot(body))
                 if len(parts) == 4 and parts[:2] == ["api", "device"] and parts[3] == "label":
+                    if not parts[2].isdigit():
+                        raise HTTPError(400, "Bad controller id.")
                     return self._json(app.set_label(int(parts[2]), body))
                 return self._json({"error": "not found"}, 404)
-            except Exception as e:  # noqa: BLE001
+            except HTTPError as e:
+                self.close_connection = True  # the body may not have been read
+                return self._json({"error": str(e)}, e.status)
+            except (BrokenPipeError, ConnectionResetError):
+                return None
+            except Exception:  # noqa: BLE001 - logged; the page gets a plain message
                 log.exception("request failed: %s", self.path)
-                return self._json({"error": str(e)}, 500)
+                return self._json({"error": SERVER_ERROR}, 500)
 
         def _static(self, path: str):
             if path in ("", "/"):
                 path = "/index.html"
+            # Refuse Windows path tricks before touching the file system: backslashes,
+            # drive letters / alternate streams, and encoded characters (no file uses them).
+            if any(ch in path for ch in "\\:%"):
+                return self._send(404, b"not found", "text/plain")
             target = (WEB / path.lstrip("/")).resolve()
             if WEB not in target.parents or not target.is_file():
                 return self._send(404, b"not found", "text/plain")
@@ -301,11 +388,13 @@ def make_handler(app: App):
         def _live(self):
             """Stream the stick state at live_hz, and a status line once a second."""
             self.send_response(200)
+            self._security_headers()
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             period = 1.0 / max(1, int(app.cfg.get("dashboard", "live_hz")))
             last_t, last_status = None, 0.0
+            app.client_joined()
             try:
                 while not getattr(self.server, "closing", False):
                     latest = app.mgr.latest
@@ -325,6 +414,8 @@ def make_handler(app: App):
                     time.sleep(period)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
+            finally:
+                app.client_left()
 
     return Handler
 
@@ -346,6 +437,20 @@ def _port_free(host: str, port: int) -> bool:
             return False
 
 
+def _is_aim_coach(host: str, port: int) -> bool:
+    """Is the program on this port the aim coach (and not something else using 8788)?"""
+    import http.client
+    try:
+        c = http.client.HTTPConnection(host, port, timeout=2)
+        c.request("GET", "/api/status", headers={"Host": f"{host}:{port}"})
+        r = c.getresponse()
+        body = r.read(200_000)
+        c.close()
+        return (r.getheader("Server") or "").startswith("aimcoach") and "version" in json.loads(body)
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+
+
 def open_window(cfg, url: str):
     mode = cfg.get("dashboard", "open_in")
     if mode == "none":
@@ -364,6 +469,10 @@ def serve(cfg, open_window_flag: bool = True, port: int | None = None) -> int:
     port = port or int(cfg.get("dashboard", "port"))
     url = f"http://{host}:{port}/"
     if not _port_free(host, port):
+        if not _is_aim_coach(host, port):
+            print(f"Port {port} is used by another program, so the dashboard can't start. Close that program, "
+                  "or set dashboard.port in config.toml to a free port.")
+            return 2
         print(f"The aim coach is already running at {url}; opening it.")
         if open_window_flag:
             open_window(cfg, url)
@@ -376,11 +485,17 @@ def serve(cfg, open_window_flag: bool = True, port: int | None = None) -> int:
     print(f"Aim coach dashboard at {url}  (Ctrl+C to stop)", flush=True)
     proc = open_window(cfg, url) if open_window_flag else None
     if proc is not None:
+        # Stop when the dashboard window has been closed for a few seconds. Watching Edge's
+        # own process doesn't work: when an Edge window on this profile is already open,
+        # the new launch hands over to it and exits at once.
         def watch():
-            proc.wait()
-            print("Dashboard window closed; stopping.", flush=True)
-            httpd.closing = True
-            httpd.shutdown()
+            while not getattr(httpd, "closing", False):
+                time.sleep(1)
+                if app.window_gone():
+                    print("Dashboard window closed; stopping.", flush=True)
+                    httpd.closing = True
+                    httpd.shutdown()
+                    return
         threading.Thread(target=watch, daemon=True).start()
     try:
         httpd.serve_forever(poll_interval=0.5)

@@ -134,10 +134,11 @@ def list_devices(conn) -> list[dict]:
     return out
 
 
-def set_label(conn, device_id: int, label: str) -> None:
+def set_label(conn, device_id: int, label: str) -> bool:
+    """False when there is no such device."""
     label = label.strip()[:60] or None
     with conn:
-        conn.execute("UPDATE devices SET label = ? WHERE id = ?", (label, device_id))
+        return conn.execute("UPDATE devices SET label = ? WHERE id = ?", (label, device_id)).rowcount > 0
 
 
 # -- deadzone tests ------------------------------------------------------------------

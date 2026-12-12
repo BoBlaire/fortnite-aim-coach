@@ -35,7 +35,8 @@ const ICON = {
   pulse: '<svg viewBox="0 0 20 20"><path d="M2 10h4l2-5 4 10 2-5h4"/></svg>',
 };
 
-const S = { charts: [], current: null, status: null, live: null, trail: { l: [], r: [] }, zoom: 1 };
+const S = { charts: [], current: null, status: null, live: null, trail: { l: [], r: [] }, zoom: 1,
+  job: null, jobShown: null, jobWatching: false, viewGen: 0 };
 
 // ---------------------------------------------------------------- network
 async function api(path) {
@@ -103,8 +104,14 @@ function chart(el, cfg) {
   u.over.addEventListener("mouseleave", hideTip);
   const ro = new ResizeObserver(() => { const w = el.clientWidth; if (w && Math.abs(w - u.width) > 1) u.setSize({ width: w, height: opts.height }); });
   ro.observe(el);
-  S.charts.push({ u, ro });
-  return u;
+  const entry = { u, ro };
+  S.charts.push(entry);
+  return entry;
+}
+function dropCharts(list) {
+  for (const ch of list) { ch.ro.disconnect(); ch.u.destroy(); }
+  S.charts = S.charts.filter(ch => !list.includes(ch));
+  list.length = 0;
 }
 
 // ---------------------------------------------------------------- canvas drawing
@@ -199,19 +206,45 @@ function renderPad() {
 }
 
 // ---------------------------------------------------------------- jobs
-async function runJob(kind, onUpdate) {
+// The running test lives in S.job, not in a view: a view redrawn during a test (theme
+// switch, device change) picks it up again on mount, and only the current view is told.
+const FINISHED = ["done", "error", "cancelled"];
+const jobRunning = kind => !!(S.job && (!kind || S.job.kind === kind) && !FINISHED.includes(S.job.phase));
+async function watchJob() {
+  if (S.jobWatching) return;
+  S.jobWatching = true;
+  let fails = 0;
+  try {
+    for (;;) {
+      let j;
+      try { j = (await api("job")).job; fails = 0; }
+      catch (e) {
+        if (++fails < 25) { await sleep(200); continue; }   // about 5 s without an answer
+        j = S.job && { ...S.job, phase: "error", message: `Lost contact with the app (${e.message}). Is it still running?` };
+      }
+      S.job = j;
+      if (S.current && S.current.onJob) S.current.onJob(j);
+      if (!j || FINISHED.includes(j.phase)) return;
+      await sleep(120);
+    }
+  } finally { S.jobWatching = false; }
+}
+async function startJob(kind) {
   let r;
-  try { r = await post("job/" + kind); } catch (e) { toast(esc(e.message)); return null; }
-  if (!r.ok) { toast(esc(r.message)); return null; }
-  const id = r.job.id;
-  for (;;) {
-    await sleep(120);
-    let j;
-    try { j = (await api("job")).job; } catch (e) { continue; }
-    if (!j || j.id !== id) return null;
-    onUpdate(j);
-    if (["done", "error", "cancelled"].includes(j.phase)) return j;
-  }
+  try { r = await post("job/" + kind); } catch (e) { toast(`Couldn't start the test: ${esc(e.message)}`, 7000); return; }
+  if (!r.ok) { toast(esc(r.message)); return; }
+  S.job = r.job;
+  if (S.current && S.current.onJob) S.current.onJob(S.job);
+  watchJob();
+}
+async function cancelJob() {
+  try { await post("job/cancel"); } catch (e) { toast(`Couldn't cancel: ${esc(e.message)}`, 7000); }
+}
+// The view that shows a finished test's result first marks it shown, so it appears once.
+function takeResult(j) {
+  if (!j || !FINISHED.includes(j.phase) || S.jobShown === j.id) return false;
+  S.jobShown = j.id;
+  return true;
 }
 function countRing(remaining, total, label, rec) {
   const r = 78, C = 2 * Math.PI * r, f = total ? Math.max(0, Math.min(1, remaining / total)) : 0;
@@ -262,7 +295,8 @@ async function viewDevices(root) {
   $("#btns", page).innerHTML = BTN.map(b => `<span data-b="${b}">${b}</span>`).join("");
 
   const hero = s => {
-    const on = s.state === "connected", d = on ? s.device : null, rate = on ? (s.rate || s.live_rate) : null, stats = on ? (s.stats || {}) : {};
+    // "rate" comes with every status update (null while the sticks rest); live_rate only with the first load.
+    const on = s.state === "connected", d = on ? s.device : null, rate = on ? ("rate" in s ? s.rate : s.live_rate) : null, stats = on ? (s.stats || {}) : {};
     const last = d && (devs.devices.find(x => x.id === d.device_id) || {}).last_rate;
     const gone = !on && s.device ? `Last seen: ${esc(s.device.display || s.device.name)}` : "";
     $("#dev-hero", page).innerHTML = `
@@ -315,8 +349,8 @@ async function viewDevices(root) {
     const b = ev.target.closest("[data-save]");
     if (!b) return;
     const id = b.dataset.save, v = $(`input[data-id="${id}"]`, page).value;
-    await post(`device/${id}/label`, { label: v });
-    toast("Name saved.");
+    try { await post(`device/${id}/label`, { label: v }); toast("Name saved."); }
+    catch (e) { toast(`Couldn't save the name: ${esc(e.message)}`, 7000); }
   };
 
   const rateIdle = () => {
@@ -325,23 +359,26 @@ async function viewDevices(root) {
       <button class="btn btn-primary" id="rate-go">${ICON.pulse}Measure report rate</button>
       ${hist.length ? `<table class="plain" style="margin-top:14px"><tr><th>When</th><th>Connection</th><th class="n">Rate</th><th class="n">Fastest</th></tr>
         ${hist.slice(0, 6).map(r => `<tr><td>${fmt.dt(r.created_at)}</td><td>${cap(r.connection)}</td><td class="n">${r.at_least ? "≥" : ""}${fmt.hz(r.median_hz)} Hz</td><td class="n">${fmt.hz(r.fast_hz)} Hz</td></tr>`).join("")}</table>` : ""}`;
-    $("#rate-go", page).onclick = startRate;
+    $("#rate-go", page).onclick = () => startJob("rate");
   };
-  const startRate = async () => {
+  const onRateJob = async j => {
+    if (!j || j.kind !== "rate") return;
     const box = $("#rate-box", page);
-    const j = await runJob("rate", j => {
-      if (j.phase === "letgo" || j.phase === "moving")
-        box.innerHTML = `<div class="runner" style="grid-template-columns:150px 1fr;min-height:0">${countRing(j.remaining_s || 0, j.phase === "moving" ? st.config.rate_test.duration_s : 2, j.phase === "moving" ? "moving" : "get ready", j.phase === "moving")}
-          <div><h3>${j.phase === "moving" ? "Keep moving both sticks" : "Get ready"}</h3><p>${esc(j.message)}</p><button class="btn btn-ghost" id="rate-x">Cancel</button></div></div>`;
-      const x = $("#rate-x", page); if (x) x.onclick = () => post("job/cancel");
-    });
-    if (!j) return rateIdle();
-    if (j.phase === "done") {
-      const r = j.result;
-      toast(`<b>Report rate: ${fmt.hz(r.median_hz)} Hz</b>${r.at_least ? " (at least: the logger can't see faster)" : ""}`);
-      Object.assign(devs, await api("devices"));
-    } else if (j.phase === "error") toast(esc(j.message), 7000);
-    rateIdle();
+    if (!FINISHED.includes(j.phase)) {
+      if (j.phase !== "letgo" && j.phase !== "moving") return;
+      box.innerHTML = `<div class="runner" style="grid-template-columns:150px 1fr;min-height:0">${countRing(j.remaining_s || 0, j.phase === "moving" ? st.config.rate_test.duration_s : 2, j.phase === "moving" ? "moving" : "get ready", j.phase === "moving")}
+        <div><h3>${j.phase === "moving" ? "Keep moving both sticks" : "Get ready"}</h3><p>${esc(j.message)}</p><button class="btn btn-ghost" id="rate-x">Cancel</button></div></div>`;
+      $("#rate-x", page).onclick = cancelJob;
+      return;
+    }
+    if (takeResult(j)) {
+      if (j.phase === "done") {
+        const r = j.result;
+        toast(`<b>Report rate: ${r.at_least ? "≥" : ""}${fmt.hz(r.median_hz)} Hz</b>${r.at_least ? " (at least: the logger can't see faster)" : ""}`);
+        try { Object.assign(devs, await api("devices")); } catch (e) { /* the table just stays as it was */ }
+      } else if (j.phase === "error") toast(esc(j.message), 7000);
+    }
+    if (S.current && S.current.onJob === onRateJob) rateIdle();
   };
   rateIdle();
 
@@ -370,8 +407,9 @@ async function viewDevices(root) {
     $$("#btns span", page).forEach(s => s.classList.toggle("on", f.b.includes(s.dataset.b)));
   };
   return {
-    mounted() { frame(); },
+    mounted() { frame(); if (S.job && S.job.kind === "rate") onRateJob(S.job); },
     cleanup() { cancelAnimationFrame(raf); },
+    onJob: onRateJob,
     onStatus(s) {
       const prevId = st.device && st.device.device_id;
       Object.assign(st, { state: s.state, message: s.message, device: s.device, stats: s.stats, rate: s.rate,
@@ -384,6 +422,7 @@ async function viewDevices(root) {
 
 // ---------------------------------------------------------------- deadzone view
 async function viewDeadzone(root, arg) {
+  const gen = S.viewGen, alive = () => S.viewGen === gen;   // route() counts views
   setCrumbs(`<h1>Deadzone test</h1><span class="sub">Where your sticks stop when nobody touches them</span>`);
   const st = await api("status");
   const c = st.config.deadzone;
@@ -408,11 +447,11 @@ async function viewDeadzone(root, arg) {
           <li>Each stick gets the lowest whole % above the larger of its resting peak and ${c.flicks ? "where it stopped after a flick" : "nothing else"}, plus ${c.margin_pct}%, never below ${c.start_pct}%. It's a starting point for Fortnite's slider: check it in game.</li></ol>
         ${st.state === "connected" ? `<button class="btn btn-primary" id="dz-go">${ICON.play}Start deadzone test</button>`
           : callout("warn", `<b>${esc(st.message || "No controller connected.")}</b>`)}</div></div>`;
-    const b = $("#dz-go", page); if (b) b.onclick = start;
+    const b = $("#dz-go", page); if (b) b.onclick = () => { $("#dz-result", page).innerHTML = ""; startJob("deadzone"); };
   };
-  const start = async () => {
-    $("#dz-result", page).innerHTML = "";
-    const j = await runJob("deadzone", j => {
+  const onJob = j => {
+    if (!j || j.kind !== "deadzone") return;
+    if (!FINISHED.includes(j.phase)) {
       const P = {
         flicking: [c.flick_s, "flick", true, "Flick each stick and let go"],
         letgo: [c.countdown_s, "let go", false, "Put the controller down"],
@@ -422,10 +461,11 @@ async function viewDeadzone(root, arg) {
       $("#dz-run", page).innerHTML = `<div class="runner">${countRing(j.remaining_s || 0, P[0], P[1], P[2])}
         <div><h3>${P[3]}</h3><p>${esc(j.message)}</p>
         <button class="btn btn-ghost" id="dz-x">${ICON.stop}Cancel</button></div></div>`;
-      $("#dz-x", page).onclick = () => post("job/cancel");
-    });
+      $("#dz-x", page).onclick = cancelJob;
+      return;
+    }
     idle();
-    if (!j) return;
+    if (!takeResult(j)) return;
     if (j.phase === "done") { showResult(j.result); loadHistory(); }
     else $("#dz-result", page).innerHTML = `<div class="callouts">${callout(j.phase === "error" ? "crit" : "info", esc(j.message))}</div>`;
   };
@@ -456,11 +496,14 @@ async function viewDeadzone(root, arg) {
   const sel = $("#dz-dev", page);
   sel.innerHTML = devs.length ? devs.map(d => `<option value="${d.id}" ${d.id === devId ? "selected" : ""}>${esc(d.display)}</option>`).join("") : "<option>No controllers yet</option>";
   sel.onchange = () => loadHistory();
+  const myCharts = [];
   const loadHistory = async () => {
-    for (const ch of S.charts) { ch.ro.disconnect(); ch.u.destroy(); }
-    S.charts = [];
     const id = sel.value;
-    const tests = id && !isNaN(+id) ? (await api("deadzone?device=" + id)).tests : [];
+    let tests = [];
+    try { tests = id && !isNaN(+id) ? (await api("deadzone?device=" + id)).tests : []; }
+    catch (e) { if (alive()) $("#dz-chart", page).innerHTML = `<div class="chart-empty" style="height:120px">Couldn't load the history: ${esc(e.message)}</div>`; return; }
+    if (!alive()) return;   // this view was replaced while loading: leave the new one's chart alone
+    dropCharts(myCharts);
     const el = $("#dz-chart", page);
     el.innerHTML = "";
     if (!tests.length) {
@@ -469,14 +512,14 @@ async function viewDeadzone(root, arg) {
       return;
     }
     const asc = [...tests].reverse();
-    chart(el, {
+    myCharts.push(chart(el, {
       height: 240,
       data: [asc.map(t => t.created_at), asc.map(t => t.left_peak), asc.map(t => t.right_peak)],
       series: [{ label: "Left", color: css("--s-left") }, { label: "Right", color: css("--s-right") }],
       yFmt: v => v + "%",
       tip: (u, i) => tipRow(css("--s-left"), "Left", `${fmt.pct(asc[i].left_peak, 2)} → ${asc[i].left_rec}%`)
         + tipRow(css("--s-right"), "Right", `${fmt.pct(asc[i].right_peak, 2)} → ${asc[i].right_rec}%`),
-    });
+    }));
     $("#dz-table", page).innerHTML = `<table class="plain"><tr><th>When</th><th class="n">Left peak</th><th class="n">Left deadzone</th><th class="n">Right peak</th><th class="n">Right deadzone</th><th class="n">Reports</th></tr>
       ${tests.slice(0, 12).map(t => `<tr class="click" data-t="${t.id}"><td>${fmt.dt(t.created_at)}</td><td class="n">${fmt.pct(t.left_peak, 2)}</td><td class="n"><b>${t.left_rec}%</b></td>
         <td class="n">${fmt.pct(t.right_peak, 2)}</td><td class="n"><b>${t.right_rec}%</b></td><td class="n">${t.reports.toLocaleString()}</td></tr>`).join("")}</table>`;
@@ -492,11 +535,12 @@ async function viewDeadzone(root, arg) {
   };
   idle();
   return {
-    mounted() { loadHistory(); },
+    mounted() { loadHistory(); if (S.job && S.job.kind === "deadzone") onJob(S.job); },
+    onJob,
     onStatus(s) {
       const was = st.state;
       Object.assign(st, { state: s.state, message: s.message, device: s.device });
-      if (was !== s.state && !$("#dz-x", page)) idle();
+      if (was !== s.state && !jobRunning("deadzone")) idle();
     },
   };
 }
@@ -516,6 +560,7 @@ async function route(soft = false) {
   const old = S.charts;
   S.charts = [];
   const holder = document.createElement("div");
+  S.viewGen++;
   let ctl = null;
   try { ctl = await VIEWS[name](holder, arg); }
   catch (e) { holder.innerHTML = `<div class="page empty"><b>Couldn't load this view</b>${esc(e.message)}</div>`; }
@@ -539,5 +584,6 @@ function init() {
   addEventListener("hashchange", () => route(false));
   connectLive();
   route(false);
+  api("job").then(r => { if (r.job && !FINISHED.includes(r.job.phase)) { S.job = r.job; watchJob(); } }).catch(() => {});
 }
 init();
