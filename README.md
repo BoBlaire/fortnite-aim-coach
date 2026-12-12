@@ -22,8 +22,11 @@ test, deadzone test).
 
 ## Setup
 
-Python 3.11+ (3.13 tested). Milestone 1 needs **no packages**: everything is
-Python's standard library. The chart library (uPlot, MIT) is a vendored file
+Python 3.11 or newer (3.13 and 3.11 tested). `aim.cmd` looks for 3.13 in its
+usual install folder, then asks the `py` launcher for 3.13, 3.12 or 3.11, and
+says so plainly if none is there; it never falls back to plain `python` (which
+can be the Microsoft Store stub). Milestone 1 needs **no packages**: everything
+is Python's standard library. The chart library (uPlot, MIT) is a vendored file
 in `aimcoach/web/vendor/`.
 
 ## Run it (from VS Code's terminal in this folder)
@@ -33,8 +36,9 @@ in `aimcoach/web/vendor/`.
 ```
 
 Opens the dashboard in its own window at http://127.0.0.1:8788/. Closing the
-window (the app stops about 10 s after the last dashboard page closes, so a
-reload doesn't count) or pressing Ctrl+C in the terminal stops everything. If
+window stops the app about 10 s after the last dashboard page closes (so a
+reload doesn't count). Ctrl+C in the terminal stops the app at once, but leaves
+the window open on a page that can't reach it; close that yourself. If
 the aim coach is already running, `aim serve` opens its page instead. If another
 program is using port 8788, it says so and stops; set `dashboard.port`.
 A test keeps running if you switch pages or themes, and its result shows when
@@ -49,11 +53,12 @@ Terminal-only check for 30 seconds: detected controller, raw stick values,
 report rate and logger rate.
 
 ```powershell
-py -3 -X utf8 -m unittest discover -s tests -v
+py -3.13 -X utf8 -m unittest discover -s tests -v
 ```
 
-Runs the unit tests. The same three commands are VS Code tasks (Terminal → Run
-Task → "Aim: …") and debug configurations.
+Runs the unit tests. On the owner's PC the same three commands are also VS Code
+tasks (Terminal → Run Task → "Aim: …") and debug configurations; `.vscode/` is
+kept out of git.
 
 ## How it works
 
@@ -152,8 +157,9 @@ reports a battery; it can't tell Bluetooth from the Xbox Wireless Adapter.
    Releases that stop more than 12% off centre are left out with a warning.
    If the controller disconnects mid-test, nothing is saved.
 
-Results are saved per controller with the date, so the Drift history chart
-shows if a stick gets worse over time. Give each controller a name on the
+Results are saved per controller model with the date, so the Drift history
+chart shows if a stick gets worse over time. Two identical pads share one
+history (see "One entry per model" above). Give each model a name on the
 Devices page.
 
 ## Settings and the database
@@ -171,7 +177,7 @@ database, stops the app with a message saying what to do.
 ## Folder layout
 
 ```
-aim.cmd                 launcher (finds Python, runs "py -m aimcoach")
+aim.cmd                 launcher (finds Python 3.11+, runs "-m aimcoach")
 config.toml             all thresholds, rates, sizes and hotkeys
 aimcoach/
   __main__.py           command line: serve, probe
@@ -187,6 +193,7 @@ aimcoach/
     rates.py            report-rate maths
   web/                  dashboard (HTML, CSS, JS, vendored uPlot)
 tests/                  unit tests
+THIRD_PARTY.md          code and ideas from elsewhere, with licences and sources
 data/                   database and logs (created on first run, not in git;
                         the log rotates at about 1 MB, three old files kept)
 ```

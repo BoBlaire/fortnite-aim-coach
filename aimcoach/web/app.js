@@ -157,7 +157,7 @@ function drawStick(c, x, y, trail, dzPct, color, zoom) {
   g.strokeStyle = css("--line-2"); g.lineWidth = 1.5; g.beginPath(); g.arc(cx, cy, R, 0, Math.PI * 2); g.stroke();
   if (zoom > 1) { g.fillStyle = css("--ink-3"); g.font = '11px "Segoe UI", system-ui'; g.fillText(`edge = ${(100 / zoom).toFixed(0)}%`, 8, h - 8); }
 }
-/* Deadzone result: every resting position as a dot, the recommended deadzone as a dashed ring. */
+/* Deadzone result: every resting position as a dot, the deadzone to start from as a dashed ring. */
 function drawScatter(c, pts, recPct, color) {
   const [g, w, h] = fitCanvas(c);
   const span = Math.max(recPct * 1.25, 3);              // % shown from the centre to the edge
@@ -280,7 +280,7 @@ async function viewDevices(root) {
             <div class="trig"><span>LT</span><div class="bar"><i id="tr-l"></i></div><span class="v" id="tv-l">0</span></div>
             <div class="trig" style="margin-top:6px"><span>RT</span><div class="bar"><i id="tr-r"></i></div><span class="v" id="tv-r">0</span></div></div>
           <div><div class="stick-title" style="margin-bottom:8px">Buttons</div><div class="pad-buttons" id="btns"></div></div>
-          <div class="small muted">Values are raw, before any deadzone. ${dz ? `The dashed ring is your last recommended deadzone (${dz.left_rec}% / ${dz.right_rec}%).` : "Run the deadzone test to see your deadzone ring here."}</div>
+          <div class="small muted">Values are raw, before any deadzone. ${dz ? `The dashed ring is the deadzone to start from, from your last test (${dz.left_rec}% / ${dz.right_rec}%).` : "Run the deadzone test to see your deadzone ring here."}</div>
         </div>
       </div>
     </section>

@@ -5,8 +5,9 @@ or the game: no XInputSetState (rumble), no virtual devices, no remapping.
 
 XInput returns raw stick values (-32768..32767) with no deadzone applied: the
 XINPUT_GAMEPAD_*_DEADZONE constants are only suggestions for games, so we see
-exactly what the stick reports. dwPacketNumber goes up whenever the state
-changes, which is how the logger spots a new controller report.
+exactly what the stick reports. dwPacketNumber changes whenever the state
+changes (Microsoft promises no step size), which is how the logger spots a new
+controller report.
 """
 
 from __future__ import annotations

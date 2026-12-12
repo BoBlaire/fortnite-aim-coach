@@ -5,3 +5,4 @@
 #
 # The dashboard's chart library is vendored, not installed (copied from the
 # Roblox CCU tracker): uPlot 1.6.32 (MIT, by Leon Sorokin) in aimcoach/web/vendor/
+# Everything from elsewhere, with licences and sources: THIRD_PARTY.md

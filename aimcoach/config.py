@@ -22,7 +22,7 @@ DEFAULTS: dict = {
     "deadzone": {
         "countdown_s": 3, "duration_s": 10,
         "start_pct": 5,           # never recommend below this
-        "margin_pct": 1.0,        # added on top of the largest resting movement
+        "margin_pct": 1.0,        # added on top of the resting peak or the worst flick stop, whichever is larger
         "moved_abort_pct": 12,    # a stick held this far from centre for 20 ms+ means it was touched
         "flicks": 8,              # flick-and-release phase: how many flicks per stick to ask for (0 = skip it)
         "flick_s": 15,            # how long the flick phase lasts

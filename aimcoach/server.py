@@ -1,7 +1,8 @@
 """Local dashboard server (127.0.0.1 only): static files, a JSON API, a live stream
 of the controller state (Server-Sent Events) and the test jobs.
 
-It only reads the controller and the database. It never talks to Fortnite."""
+It reads the controller (through the logger) and reads and writes only its own
+database (tests, device names). It never talks to Fortnite."""
 
 from __future__ import annotations
 

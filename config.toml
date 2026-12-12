@@ -22,7 +22,7 @@ idle_gap_ms = 40                  # report gaps longer than this mean the sticks
 countdown_s = 3                   # "let go of the controller" countdown
 duration_s = 10                   # how long resting values are recorded
 start_pct = 5                     # never recommend below 5%
-margin_pct = 1.0                  # safety margin on top of the largest resting movement
+margin_pct = 1.0                  # safety margin on top of the resting peak or worst flick stop
 moved_abort_pct = 12              # a stick held this far off centre (20 ms+) was touched: retry
 flicks = 8                        # flick-and-release phase first: flicks per stick (0 = skip)
 flick_s = 15                      # how long the flick phase lasts
