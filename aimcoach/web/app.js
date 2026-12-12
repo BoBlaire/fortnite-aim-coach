@@ -350,7 +350,7 @@ async function viewDevices(root) {
 
 // ---------------------------------------------------------------- deadzone view
 async function viewDeadzone(root, arg) {
-  setCrumbs(`<h1>Deadzone test</h1><span class="sub">How far your sticks move when nobody touches them</span>`);
+  setCrumbs(`<h1>Deadzone test</h1><span class="sub">Where your sticks stop when nobody touches them</span>`);
   const st = await api("status");
   const c = st.config.deadzone;
   const devId = st.device ? st.device.device_id : null;
@@ -358,7 +358,7 @@ async function viewDeadzone(root, arg) {
     <section class="panel"><div id="dz-run"></div><div id="dz-result"></div></section>
     <section class="panel"><div class="panel-head"><h2>Drift history</h2>
       <select class="select" id="dz-dev"></select></div>
-      <div class="legend" style="margin-bottom:8px"><span><span class="key-line" style="background:var(--s-left)"></span>Left stick, largest resting movement</span>
+      <div class="legend" style="margin-bottom:8px"><span><span class="key-line" style="background:var(--s-left)"></span>Left stick, resting peak</span>
         <span><span class="key-line" style="background:var(--s-right)"></span>Right stick</span></div>
       <div class="chart" id="dz-chart"></div><div id="dz-table" style="margin-top:14px"></div></section></div>`;
   const page = root.firstElementChild;
@@ -367,9 +367,11 @@ async function viewDeadzone(root, arg) {
     $("#dz-run", page).innerHTML = `<div class="runner">
       <svg class="count-ring" viewBox="0 0 180 180"><circle class="bg" cx="90" cy="90" r="78"/><circle cx="90" cy="90" r="22" style="stroke:var(--warn);stroke-width:2;stroke-dasharray:4 4"/><circle cx="90" cy="90" r="5" style="fill:var(--s-left);stroke:none"/></svg>
       <div><h3>Find the lowest safe deadzone</h3>
-        <ol class="steps"><li>Press Start, then put the controller down on a flat surface.</li>
-          <li>Don't touch it for ${c.countdown_s + c.duration_s} seconds (${c.countdown_s} s to let go, ${c.duration_s} s recording).</li>
-          <li>Each stick gets the lowest whole % above its largest resting movement plus ${c.margin_pct}%, never below ${c.start_pct}%.</li></ol>
+        <ol class="steps">${c.flicks ? `<li>Press Start and hold the controller. For ${c.flick_s} s, push each stick all the way to the edge and let it snap back, about ${c.flicks} times each.</li>
+          <li>Then put it down on a flat surface and don't touch it for ${c.countdown_s + c.duration_s} s (${c.countdown_s} s to let go, ${c.duration_s} s recording).</li>`
+          : `<li>Press Start, then put the controller down on a flat surface.</li>
+          <li>Don't touch it for ${c.countdown_s + c.duration_s} seconds (${c.countdown_s} s to let go, ${c.duration_s} s recording).</li>`}
+          <li>Each stick gets the lowest whole % above the larger of its resting peak and ${c.flicks ? "where it stopped after a flick" : "nothing else"}, plus ${c.margin_pct}%, never below ${c.start_pct}%. It's a starting point for Fortnite's slider: check it in game.</li></ol>
         ${st.state === "connected" ? `<button class="btn btn-primary" id="dz-go">${ICON.play}Start deadzone test</button>`
           : callout("warn", `<b>${esc(st.message || "No controller connected.")}</b>`)}</div></div>`;
     const b = $("#dz-go", page); if (b) b.onclick = start;
@@ -377,10 +379,14 @@ async function viewDeadzone(root, arg) {
   const start = async () => {
     $("#dz-result", page).innerHTML = "";
     const j = await runJob("deadzone", j => {
-      if (j.phase !== "letgo" && j.phase !== "recording") return;
-      const rec = j.phase === "recording";
-      $("#dz-run", page).innerHTML = `<div class="runner">${countRing(j.remaining_s || 0, rec ? c.duration_s : c.countdown_s, rec ? "recording" : "let go", rec)}
-        <div><h3>${rec ? "Recording. Don't touch the controller." : "Let go of the controller"}</h3><p>${esc(j.message)}</p>
+      const P = {
+        flicking: [c.flick_s, "flick", true, "Flick each stick and let go"],
+        letgo: [c.countdown_s, "let go", false, "Put the controller down"],
+        recording: [c.duration_s, "recording", true, "Recording. Don't touch the controller."],
+      }[j.phase];
+      if (!P) return;
+      $("#dz-run", page).innerHTML = `<div class="runner">${countRing(j.remaining_s || 0, P[0], P[1], P[2])}
+        <div><h3>${P[3]}</h3><p>${esc(j.message)}</p>
         <button class="btn btn-ghost" id="dz-x">${ICON.stop}Cancel</button></div></div>`;
       $("#dz-x", page).onclick = () => post("job/cancel");
     });
@@ -391,16 +397,17 @@ async function viewDeadzone(root, arg) {
   };
   const card = (name, s, pts, color) => `<div class="res-card"><div>
       <h4><span class="key-band" style="background:${color}"></span>${name} stick</h4>
-      <div class="res-big">${s.recommended_pct}%<small>recommended deadzone</small></div>
-      <dl><dt>Largest resting movement</dt><dd>${fmt.pct(s.peak_pct, 2)}</dd>
+      <div class="res-big">${s.recommended_pct}%<small>deadzone to start from</small></div>
+      <dl><dt>Resting peak</dt><dd>${fmt.pct(s.peak_pct, 2)}</dd>
+        <dt>After flicks</dt><dd>${s.release_count ? `up to ${fmt.pct(s.release_max_pct, 2)} (${s.release_count} releases)` : (s.release_count === 0 ? "no clean releases" : "not measured")}</dd>
         <dt>Rests at (x, y)</dt><dd>${fmt.pct(s.offset_x_pct, 2)}, ${fmt.pct(s.offset_y_pct, 2)}</dd>
         <dt>Wobble (RMS)</dt><dd>${fmt.pct(s.noise_pct, 3)}</dd>
-        <dt>Verdict</dt><dd>${s.drift ? '<span class="warn-ink">Drifts</span>' : '<span class="ok-ink">No drift</span>'}</dd></dl></div>
-      <canvas data-stick="${name.toLowerCase()}" title="Every resting position; dashed ring = recommended deadzone"></canvas></div>`;
+        <dt>Verdict</dt><dd>${s.drift ? `<span class="warn-ink">${s.basis === "release" ? "Stops off centre" : "Drifts"}</span>` : '<span class="ok-ink">No drift</span>'}</dd></dl></div>
+      <canvas data-stick="${name.toLowerCase()}" title="Every resting position; dashed ring = the deadzone to start from"></canvas></div>`;
   const showResult = r => {
     const warn = r.warnings.map(w => callout(r.status === "moved" ? "warn" : "info", esc(w))).join("");
     const head = r.status === "ok"
-      ? callout("info", `<b>Saved for ${esc(r.device)}.</b> ${r.reports.toLocaleString()} reports in ${r.duration_s} s. Set these in Fortnite under Controller → Deadzone.`)
+      ? callout("info", `<b>Saved for ${esc(r.device)}.</b> ${r.reports.toLocaleString()} reports in ${r.duration_s} s.`) + (r.note ? callout("info", esc(r.note)) : "")
       : callout("warn", "<b>Not saved: the controller wasn't resting.</b>");
     $("#dz-result", page).innerHTML = `<div class="callouts">${head}${warn}</div>
       ${r.status === "ok" ? `<div class="result-grid">${card("Left", r.left, r.points.left, css("--s-left"))}${card("Right", r.right, r.points.right, css("--s-right"))}</div>` : ""}`;
@@ -435,7 +442,7 @@ async function viewDeadzone(root, arg) {
       tip: (u, i) => tipRow(css("--s-left"), "Left", `${fmt.pct(asc[i].left_peak, 2)} → ${asc[i].left_rec}%`)
         + tipRow(css("--s-right"), "Right", `${fmt.pct(asc[i].right_peak, 2)} → ${asc[i].right_rec}%`),
     });
-    $("#dz-table", page).innerHTML = `<table class="plain"><tr><th>When</th><th class="n">Left resting</th><th class="n">Left deadzone</th><th class="n">Right resting</th><th class="n">Right deadzone</th><th class="n">Reports</th></tr>
+    $("#dz-table", page).innerHTML = `<table class="plain"><tr><th>When</th><th class="n">Left peak</th><th class="n">Left deadzone</th><th class="n">Right peak</th><th class="n">Right deadzone</th><th class="n">Reports</th></tr>
       ${tests.slice(0, 12).map(t => `<tr class="click" data-t="${t.id}"><td>${fmt.dt(t.created_at)}</td><td class="n">${fmt.pct(t.left_peak, 2)}</td><td class="n"><b>${t.left_rec}%</b></td>
         <td class="n">${fmt.pct(t.right_peak, 2)}</td><td class="n"><b>${t.right_rec}%</b></td><td class="n">${t.reports.toLocaleString()}</td></tr>`).join("")}</table>`;
     $("#dz-table", page).onclick = ev => {
@@ -444,7 +451,7 @@ async function viewDeadzone(root, arg) {
       const t = tests.find(x => x.id === +tr.dataset.t);
       const L = { ...t.details.left }, R = { ...t.details.right };
       showResult({ status: t.status, device: t.device, reports: t.reports, duration_s: t.duration_s, left: L, right: R,
-        points: t.details.points || {}, warnings: t.details.warnings || [] });
+        points: t.details.points || {}, warnings: t.details.warnings || [], note: t.details.note });
       $("#view").scrollTo({ top: 0, behavior: "smooth" });
     };
   };

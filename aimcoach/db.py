@@ -127,7 +127,8 @@ def set_label(conn, device_id: int, label: str) -> None:
 # -- deadzone tests ------------------------------------------------------------------
 def save_deadzone(conn, device_id: int, result: dict) -> int:
     L, R = result["left"], result["right"]
-    details = {"left": L, "right": R, "warnings": result.get("warnings", []), "points": result.get("points", {})}
+    details = {"left": L, "right": R, "warnings": result.get("warnings", []), "points": result.get("points", {}),
+               "note": result.get("note"), "flick_phase": result.get("flick_phase", False)}
     with conn:
         cur = conn.execute(
             "INSERT INTO deadzone_tests (device_id, created_at, duration_s, reports, status, "

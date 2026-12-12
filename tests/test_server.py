@@ -104,3 +104,37 @@ class LoggingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeadzoneJobTests(unittest.TestCase):
+    def test_flick_phase_comes_first_and_feeds_the_analysis(self):
+        """F3: hold and flick, then put down and rest; releases go into the result."""
+        MS = 1_000_000
+        flick = [(i * 1200 * MS + d, 0, 0, 0, 0, 0, 0, x, 0) for i in range(8) for d, x in ((0, 30000), (120 * MS, 1500))]
+        rest = [(0, 0, 0, 0, 0, 0, 0, 300, 0)]
+        phases = []
+
+        class Rec:
+            def __init__(self, t_end):
+                self.t_end = t_end
+
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(Path(d))
+            app = server.App(cfg, FakeManager())
+            app.job = {"phase": "starting"}
+
+            def fake_record(seconds, phase, message):
+                phases.append(phase)
+                if phase == "flicking":
+                    return flick, Rec(10_000 * MS), {"device_id": 1, "name": "pad"}
+                return rest, Rec(10_000 * MS), {"device_id": 1, "name": "pad"}
+
+            with mock.patch.object(app, "_record", side_effect=fake_record), \
+                 mock.patch.object(app, "_wait"), mock.patch.object(app, "_phase", side_effect=lambda p, *a, **k: phases.append(p)), \
+                 mock.patch("aimcoach.server.db.save_deadzone", return_value=7):
+                result = app._deadzone_job()
+            app.close_conn()
+        self.assertEqual(phases, ["flicking", "letgo", "recording"])
+        self.assertEqual(result["right"]["release_count"], 8)
+        self.assertEqual(result["right"]["recommended_pct"], 6)   # 1500 raw = 4.58% + 1 -> 6
+        self.assertTrue(result["saved"])

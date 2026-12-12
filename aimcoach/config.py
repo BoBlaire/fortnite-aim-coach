@@ -23,7 +23,9 @@ DEFAULTS: dict = {
         "countdown_s": 3, "duration_s": 10,
         "start_pct": 5,           # never recommend below this
         "margin_pct": 1.0,        # added on top of the largest resting movement
-        "moved_abort_pct": 25,    # resting movement above this means the stick was touched
+        "moved_abort_pct": 12,    # a stick held this far from centre for 20 ms+ means it was touched
+        "flicks": 8,              # flick-and-release phase: how many flicks per stick to ask for (0 = skip it)
+        "flick_s": 15,            # how long the flick phase lasts
     },
     "rate_test": {"duration_s": 5, "min_reports": 50},
     # Used from Milestone 2 / 5 on; listed now so the file is complete.
@@ -80,7 +82,8 @@ RANGES: dict = {
     "controller": {"poll_hz": (60, 4000), "stall_warn_ms": (1, 1000), "live_buffer_s": (1, 600),
                    "idle_gap_ms": (5, 1000)},
     "deadzone": {"countdown_s": (0, 30), "duration_s": (2, 120), "start_pct": (0, 50),
-                 "margin_pct": (0, 20), "moved_abort_pct": (1, 100)},
+                 "margin_pct": (0, 20), "moved_abort_pct": (1, 100),
+                 "flicks": (0, 30), "flick_s": (5, 60)},
     "rate_test": {"duration_s": (1, 60), "min_reports": (5, 10000)},
     "capture": {"crop_px": (64, 2048), "fps": (1, 500), "keep_sample_frames": (0, 200)},
     "session": {"length_s": (10, 3600), "countdown_s": (0, 30)},

@@ -89,19 +89,33 @@ rate is shown as "at least". Bluetooth Xbox pads usually come out around
 
 ### Deadzone test
 
-1. Press Start and put the controller down. After a 3 s countdown, 10 s of
-   resting values are recorded.
-2. Each value counts for as long as it lasted (XInput reports changes only), so
+1. Press Start and hold the controller. For 15 s, push each stick all the way
+   to the edge and let it snap back, about 8 times each. Sticks often stop a
+   little off centre after a flick, which a resting test alone never sees.
+2. Then put the controller down. After a 3 s countdown, 10 s of resting values
+   are recorded.
+3. Each value counts for as long as it lasted (XInput reports changes only), so
    averages are time-weighted.
-3. Per stick, in % of full tilt:
-   - **largest resting movement**: the biggest distance from centre,
-     `sqrt(x² + y²)`, at any moment
+4. Per stick, in % of full tilt:
+   - **resting peak**: the distance from centre, `sqrt(x² + y²)`, that the stick
+     stays under 99.5% of the time. Blips shorter than that (50 ms of a 10 s
+     test) are ignored.
+   - **after flicks**: where it stopped 150 ms after each flick came back
+     (past 50%, then under 25%), if it wasn't pushed again by then
    - **rests at**: time-weighted mean x and y
    - **wobble**: RMS distance from that mean
-4. Recommended deadzone = `max(5, ceil(largest resting movement + 1))` %.
-   It starts at 5% and only goes higher when the stick drifts. Margin and floor
-   are in `config.toml` (`[deadzone]`).
-5. If a stick moved more than 25% the test is marked "moved" and not saved.
+5. Deadzone to start from = `max(5, ceil(max(resting peak, worst release) + 1))` %.
+   It starts at 5% and only goes higher when the stick drifts or stops off
+   centre. Margin, floor, number of flicks (0 skips that phase) and phase
+   lengths are in `config.toml` (`[deadzone]`).
+6. **It's a starting point, not a proven setting.** These are raw XInput
+   values. Epic doesn't publish the scale or shape of Fortnite's deadzone
+   slider, so nobody has confirmed that 6% here means 6% there. Check it in
+   game: set the slider to the number, let go of the stick, and the view
+   shouldn't move.
+7. The resting part is marked "moved" and not saved if a button or trigger is
+   pressed, or a stick sits more than 12% from centre for 20 ms or longer.
+   Releases that stop more than 12% off centre are left out with a warning.
    If the controller disconnects mid-test, nothing is saved.
 
 Results are saved per controller with the date, so the Drift history chart

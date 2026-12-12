@@ -152,10 +152,21 @@ class App:
 
     def _deadzone_job(self) -> dict:
         c = self.cfg.raw["deadzone"]
-        self._phase("letgo", c["countdown_s"], "Let go of the controller and put it down.")
+        flick_samples = flick_end = None
+        if c["flicks"]:
+            flick_samples, flick_rec, flick_device = self._record(
+                c["flick_s"], "flicking",
+                f"Push each stick all the way to the edge and let it snap back, about {c['flicks']} times each.")
+        self._phase("letgo", c["countdown_s"], "Now put the controller down on a flat surface and let go.")
         self._wait(c["countdown_s"])
         samples, rec, device = self._record(c["duration_s"], "recording", "Recording resting values. Don't touch it.")
-        result = dz.analyze(samples, rec.t_end, c["start_pct"], c["margin_pct"], c["moved_abort_pct"])
+        if c["flicks"]:
+            if flick_device["device_id"] != device["device_id"]:
+                raise JobError("A different controller connected during the test. Nothing was saved.")
+            flick_end = flick_rec.t_end
+        result = dz.analyze(samples, rec.t_end, c["start_pct"], c["margin_pct"], c["moved_abort_pct"],
+                            release_samples=flick_samples, release_end_ns=flick_end,
+                            min_releases=max(1, c["flicks"] // 2))
         result["device"] = device.get("display") or device["name"]
         result["saved"] = False
         if result["status"] == "ok":
