@@ -33,11 +33,16 @@ DEFAULTS: dict = {
         "fps": 165,               # the frame rate to expect (your refresh rate / Fortnite's limit)
         "big_gap_ms": 25.0,       # a gap between frames longer than this is reported
         "keep_recordings": 3,     # raw frames of only the newest N sessions stay on disk (about 13 GB each)
-        "delete_video_after_analysis": True,   # from Milestone 3: delete raw frames once analysed
+        "delete_video_after_analysis": True,   # delete raw frames once their analysis is checked with nothing wrong
         "keep_sample_frames": 12, # stills kept per session after the raw frames are gone
     },
     "hotkeys": {"start": "F9", "stop": "F10"},   # F1-F24; read only, the game still gets the key
     "session": {"length_s": 120, "countdown_s": 3, "beeps": True},
+    "analysis": {
+        "auto": True,             # analyse each session right after it's saved (Milestone 3)
+        "check_frames": 16,       # random frames shown with their boxes for the owner to check
+        "fill_gaps_ms": 50.0,     # a target missing for up to this long between two matching boxes is filled in
+    },
 }
 
 
@@ -98,6 +103,7 @@ RANGES: dict = {
     "capture": {"crop_px": (64, 1440), "fps": (1, 500), "big_gap_ms": (5, 1000), "keep_recordings": (0, 50),
                 "keep_sample_frames": (0, 200)},
     "session": {"length_s": (10, 3600), "countdown_s": (0, 30)},
+    "analysis": {"check_frames": (4, 64), "fill_gaps_ms": (0, 500)},
 }
 HOTKEY_NAMES = tuple(f"F{i}" for i in range(1, 25))
 CHOICES: dict = {("dashboard", "open_in"): ("edge-app", "browser", "none")}

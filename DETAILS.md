@@ -4,10 +4,11 @@ A passive coach for controller aim in Fortnite Creative aim maps. It reads your
 controller and a small crop of your screen while you play, then scores your aim
 afterwards and suggests settings changes.
 
-**Status: Milestone 2 of 6.** Built: the controller logger, live stick view,
-report-rate and deadzone tests (Milestone 1), and recorded sessions, with the
-controller and the screen crop on one clock (Milestone 2). Not yet built: target
-detection, scoring and suggestions.
+**Status: Milestone 3 of 6.** Built: the controller logger, live stick view,
+report-rate and deadzone tests (Milestone 1); recorded sessions, with the
+controller and the screen crop on one clock (Milestone 2); finding the target in
+every frame, with a check you do by eye (Milestone 3). Not yet built: scoring
+and suggestions.
 
 ## What it never does
 
@@ -75,10 +76,11 @@ Terminal-only check for 30 seconds: detected controller, raw stick values,
 report rate and logger rate.
 
 ```powershell
-py -3.13 -X utf8 -m unittest discover -s tests -v
+.venv\Scripts\python -X utf8 -m unittest discover -s tests -v
 ```
 
-Runs the unit tests. On the owner's PC the same three commands are also VS Code
+Runs the unit tests. Use the `.venv` Python: the detection and analysis tests
+need numpy and are skipped without it. On the owner's PC the same three commands are also VS Code
 tasks (Terminal → Run Task → "Aim: …") and debug configurations; `.vscode/` is
 kept out of git.
 
@@ -226,8 +228,9 @@ frames took to reach the recorder (about 1–2 ms).
 - **For every session:** 12 stills, the controller reports, the frame times
   and all the numbers, in the database and the session folder
   `data/sessions/<date-time>/`.
-- **Raw frames:** only for the newest 3 sessions (`capture.keep_recordings`),
-  until Milestone 3's analysis can use and then delete them.
+- **Raw frames:** only for the newest 3 sessions (`capture.keep_recordings`).
+  They're deleted earlier when you save a session's check with nothing
+  marked wrong (see Targets below).
 - **Deleting by hand:** each session's page can delete just its raw frames, or
   the whole session.
 
@@ -235,6 +238,63 @@ frames took to reach the recorder (about 1–2 ms).
 conversion is pinned to one thread there: by default it starts threads on
 every core for a crop this size, and those took 12 cores and stalled the
 controller logger in the first live test.
+
+### Targets (Milestone 3)
+
+Right after a session is saved, the app looks for the target in every frame:
+about 40 seconds for 2 minutes of footage (`analysis.auto`). An older session
+whose raw frames are still on disk has a **Find the targets** button. Built
+for the owner's aim map (`2653-4796-4758`): grey training dummies in front of a
+plain blue backdrop.
+
+**In one frame:**
+1. Mark the pixels that differ from the backdrop colour (the frame's most
+   common colour, so it adapts to the light). Leave out warm colours (pink
+   tracers, yellow casings, orange damage numbers) and near-white ones (tracer
+   cores, the crosshair).
+2. Work on a grid of 4×4 px cells. Rows that are mostly marked (the floor, the
+   top edge of the wall) are dropped.
+3. Find the connected shapes. Join pieces stacked above each other (a tracer
+   across the body cuts it in two). Trim each to its tall core of columns
+   (hit sparks beside the body add only a few cells per column).
+4. The target is the biggest standing shape: taller than wide, at least 56 px,
+   not cut by the crop's edge, and not your own gun. In hip-fire your
+   character shows at the crop's left edge; a dark box next to it is the gun.
+
+**Over the whole session:**
+- **Too small:** a box much smaller than the usual target for the same aim
+  state (aiming in zooms the camera) is an effect, like the respawn ring, and is
+  dropped.
+- **Stretched:** a box stretched upward by a damage number is cut back to the
+  usual height (the feet are right).
+- **Short misses:** a miss of up to 50 ms (`analysis.fill_gaps_ms`) between
+  two matching boxes is filled in.
+
+**Your check:** the session's page shows 16 random frames with their boxes
+(green: found; yellow: filled in; none: no target). Click every frame that's
+wrong and save. With nothing marked wrong, the raw frames are deleted; the
+target positions, stills and timings stay. With anything marked, they stay so
+the detector can be improved and the session analysed again.
+
+**What's saved:** the target's box in every frame, how much of the session
+had it, and a chart of where it was relative to the crosshair. Milestone 4's
+metrics are built on these.
+
+**Known limits:**
+- A spray of bullet-impact sparks at the crosshair, right after a dummy dies,
+  can get a box for a few frames.
+- Far dummies under 56 px (hip-fire) and dummies cut by the crop's edge aren't
+  boxed.
+- A dummy in the darkened pause-menu view next to your character can be
+  dropped.
+
+**Turn rate:** this measures how fast the camera turns for each stick tilt,
+the delay, and where turning starts. It compares the right stick with how the
+target slides across the screen, so it only works when the targets stand
+still. It checks that first: after the stick comes to rest, the slide must stop.
+On the owner's aim map it doesn't, because the dummies walk (about 230–720 px/s
+on screen while the stick rests). So there it says so, and doesn't draw a
+wrong curve.
 
 ## Capture test (before Milestone 2)
 
@@ -304,12 +364,16 @@ aimcoach/
     xinput.py           read-only XInput bindings (ctypes)
     logger.py           the logger process
     manager.py          main-process side: latest state, history, recorders
+  analyse.py            Milestone 3 run: every frame, the check pictures, the owner's check
   analysis/
     deadzone.py         deadzone test maths
     rates.py            report-rate maths
+    targets.py          target detection in one frame, and the clean-up over a session
+    turn.py             turn-rate calibration (needs still targets)
   web/                  dashboard (HTML, CSS, JS, vendored uPlot)
 tests/                  unit tests
 tools/capture_spike.py  capture test before Milestone 2 (uses .venv; not app code)
+tools/detect_spike.py   Gate 2 detection prototype before Milestone 3 (not app code)
 THIRD_PARTY.md          code and ideas from elsewhere, with licences and sources
 data/                   database, logs and sessions/ (created on first run, not
                         in git; the log rotates at about 1 MB, three old files kept)
@@ -319,7 +383,7 @@ data/                   database, logs and sessions/ (created on first run, not
 
 1. ✅ Controller logger + deadzone test
 2. ✅ Screen capture (DXGI) + timestamp sync
-3. Target calibration + detection
+3. ✅ Target calibration + detection
 4. Metrics + scoring (unit-tested with synthetic flicks)
 5. Full dashboard: sessions, profiles, runs
 6. Suggestions + A/B testing

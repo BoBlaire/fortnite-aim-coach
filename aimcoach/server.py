@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, db, sessions
+from . import __version__, analyse, db, sessions
 from . import capture as capture_pkg
 from .analysis import deadzone as dz
 from .capture import frames as frames_mod
@@ -79,6 +79,7 @@ class App:
         self._stop_reason = "dashboard"
         self.capture_factory = CaptureProcess      # tests swap in a fake screen
         self.capture_available = capture_pkg.available
+        self.analysis_available = analyse.available
         self.beeps = bool(cfg.raw["session"]["beeps"])
         # Open dashboard pages (each holds one /api/live stream), to tell when the window closed.
         self._clients_lock = threading.Lock()
@@ -156,14 +157,30 @@ class App:
     # -- jobs -------------------------------------------------------------------------
     def in_session(self) -> bool:
         with self._job_lock:
-            return bool(self.job and self.job["kind"] == "session"
-                        and self.job["phase"] not in ("done", "error", "cancelled"))
+            return bool(self.job and self.job["kind"] == "session"     # analysing comes after the play
+                        and self.job["phase"] not in ("done", "error", "cancelled", "analysing"))
+
+    def busy_with(self, session_id: int) -> bool:
+        """A session is recording, or this session's files are being read by an analysis."""
+        if self.in_session():
+            return True
+        with self._job_lock:
+            j = self.job
+            if not j or j["phase"] in ("done", "error", "cancelled"):
+                return False
+            return j["kind"] == "session" or (j["kind"] == "analyse" and (j.get("params") or {}).get("id") == session_id)
 
     def start_job(self, kind: str, body: dict | None = None) -> dict:
-        runner = {"deadzone": self._deadzone_job, "rate": self._rate_job, "session": self._session_job}.get(kind)
+        runner = {"deadzone": self._deadzone_job, "rate": self._rate_job, "session": self._session_job,
+                  "analyse": self._analyse_job}.get(kind)
         if runner is None:
             return {"ok": False, "message": "Unknown test."}
         params = None
+        if kind == "analyse":
+            params = self._analyse_params(body or {})
+            ok, msg = self.analysis_available()
+            if not ok:
+                return {"ok": False, "message": msg}
         if kind == "session":
             params = self._session_params(body or {})
             ok, msg = self.capture_available()
@@ -175,9 +192,9 @@ class App:
                 return {"ok": False, "message": short}
         with self._job_lock:
             if self.job and self.job["phase"] not in ("done", "error", "cancelled"):
-                busy = "A session is already running." if self.job["kind"] == "session" else "A test is already running."
-                return {"ok": False, "message": busy}
-            if self.mgr.state != "connected":
+                busy = {"session": "A session is already running.", "analyse": "An analysis is already running."}
+                return {"ok": False, "message": busy.get(self.job["kind"], "A test is already running.")}
+            if kind != "analyse" and self.mgr.state != "connected":
                 return {"ok": False, "message": self.mgr.message or "No controller connected."}
             self._cancel.clear()
             self._stop_session.clear()
@@ -208,13 +225,13 @@ class App:
         except JobError as e:
             with self._job_lock:
                 cancelled = str(e) == "cancelled"
-                what = "Session" if self.job["kind"] == "session" else "Test"
+                what = {"session": "Session", "analyse": "Analysis"}.get(self.job["kind"], "Test")
                 self.job.update(phase="cancelled" if cancelled else "error", phase_ends=None,
                                 message=f"{what} cancelled. Nothing was saved." if cancelled else str(e))
         except Exception as e:  # noqa: BLE001 - shown on the page and logged
             log.exception("test failed")
             with self._job_lock:
-                what = "session" if self.job["kind"] == "session" else "test"
+                what = {"session": "session", "analyse": "analysis"}.get(self.job["kind"], "test")
                 self.job.update(phase="error", phase_ends=None, message=f"The {what} failed: {e}")
         finally:
             self.close_conn()
@@ -368,13 +385,55 @@ class App:
             summary = cap.stop()
             sessions.beep("end", self.beeps)
             self._phase("saving", None, "Saving the session.")
-            return self._save_session(p, device, folder, screen, cap, summary, samples, t_start, t_end,
-                                      created, stopped_by, rec.dropped, crop)
+            result = self._save_session(p, device, folder, screen, cap, summary, samples, t_start, t_end,
+                                        created, stopped_by, rec.dropped, crop)
         except BaseException:
             cap.kill()
             if folder.name not in db.session_folders(self.conn()):   # never saved: leave nothing behind
                 sessions.delete_folder(self.cfg.sessions_dir, folder.name)
             raise
+        # The session is saved. Analysis comes after; if it fails, the session stays and the
+        # analysis can be run again from its page.
+        if self.cfg.raw["analysis"]["auto"] and self.analysis_available()[0]:
+            try:
+                result["analysis"] = self._run_analysis(result["id"])
+            except analyse.AnalysisError as e:
+                result["analysis_error"] = ("Analysis stopped; run it again from the session's page."
+                                            if str(e) == "cancelled" else str(e))
+            except Exception as e:  # noqa: BLE001 - the session is kept either way
+                log.exception("analysis failed")
+                result["analysis_error"] = f"The analysis failed: {e}"
+        return result
+
+    def _analyse_params(self, body: dict) -> dict:
+        sid = body.get("id")
+        if isinstance(sid, bool) or not isinstance(sid, int):
+            raise HTTPError(400, "Bad session id.")
+        s = db.get_session(self.conn(), sid)
+        if s is None:
+            raise HTTPError(404, "No such session.")
+        if not s["recording"]:
+            raise HTTPError(409, "This session's raw frames are gone, so it can't be analysed again.")
+        return {"id": sid}
+
+    def _run_analysis(self, session_id: int) -> dict:
+        shown = [-1]
+
+        def progress(frac):
+            pct = int(frac * 100)
+            if pct != shown[0]:
+                shown[0] = pct
+                self._phase("analysing", None, f"Finding the target in every frame: {pct}%")
+
+        progress(0)
+        return analyse.run(self.conn(), self.cfg, session_id, progress, self._cancel.is_set)
+
+    def _analyse_job(self, p: dict) -> dict:
+        try:
+            a = self._run_analysis(p["id"])
+        except analyse.AnalysisError as e:
+            raise JobError(str(e)) from None
+        return {"id": p["id"], "analysis": a}
 
     def _save_session(self, p, device, folder, screen, cap, summary, samples, t_start, t_end, created,
                       stopped_by, dropped, crop) -> dict:
@@ -444,7 +503,27 @@ class App:
             i = int(name[:6])
             at = (records[i][0] - t0) / 1e9 if i < len(records) else None
             s["stills"].append({"name": name, "at_s": None if at is None else round(max(0.0, at), 2)})
+        s["analysis"] = self._analysis_view(s, records, t0)
         return {"session": s}
+
+    def _analysis_view(self, s: dict, records, t0: int) -> dict | None:
+        a = db.get_analysis(self.conn(), s["id"], with_targets=True)
+        if a is None:
+            return None
+        blob = a.pop("targets")
+        d = a["details"]
+        on_disk = set(analyse.check_names(self.cfg.sessions_dir / s["folder"]))
+        check = d.get("check", {})
+        frames = []
+        for name in check.get("frames", []):
+            if name in on_disk:
+                i = int(name[:6])
+                at = (records[i][0] - t0) / 1e9 if i < len(records) else None
+                frames.append({"name": name, "at_s": None if at is None else round(max(0.0, at), 2),
+                               "wrong": name in check.get("wrong", [])})
+        a["check_frames"] = frames
+        a["offsets"] = analyse.offsets(blob, records, t0, t0 + int(s["length_s"] * 1e9), int(s["crop_px"]))
+        return a
 
     def delete_session(self, session_id: int) -> dict:
         folder = db.delete_session(self.conn(), session_id)
@@ -461,14 +540,24 @@ class App:
         db.set_recording_gone(self.conn(), session_id)
         return {"ok": True}
 
-    def still_path(self, session_id: int, name: str) -> Path | None:
-        if not re.fullmatch(r"\d{6}\.png", name):
+    def still_path(self, session_id: int, name: str, kind: str = "stills") -> Path | None:
+        if kind not in ("stills", "check") or not re.fullmatch(r"\d{6}\.png", name):
             return None
         s = db.get_session(self.conn(), session_id)
         if s is None:
             return None
-        path = self.cfg.sessions_dir / s["folder"] / "stills" / name
+        path = self.cfg.sessions_dir / s["folder"] / kind / name
         return path if path.is_file() else None
+
+    def save_check(self, session_id: int, body: dict) -> dict:
+        wrong = body.get("wrong")
+        if not isinstance(wrong, list) or not all(isinstance(w, str) for w in wrong):
+            raise HTTPError(400, "wrong must be a list of frame names.")
+        try:
+            return analyse.save_check(self.conn(), self.cfg, session_id, wrong,
+                                      bool(self.cfg.raw["capture"]["delete_video_after_analysis"]))
+        except analyse.AnalysisError as e:
+            raise HTTPError(409, str(e)) from None
 
     # -- writes -----------------------------------------------------------------------
     def set_slot(self, body: dict) -> dict:
@@ -545,8 +634,9 @@ def make_handler(app: App):
                         return self._live()
                     if len(parts) == 2 and parts[1] in gets:
                         return self._json(gets[parts[1]](parse_qs(u.query)))
-                    if len(parts) == 5 and parts[1] == "session" and parts[3] == "still" and parts[2].isdigit():
-                        path = app.still_path(int(parts[2]), parts[4])
+                    if len(parts) == 5 and parts[1] == "session" and parts[3] in ("still", "check") \
+                            and parts[2].isdigit():
+                        path = app.still_path(int(parts[2]), parts[4], "stills" if parts[3] == "still" else "check")
                         if path is None:
                             return self._send(404, b"not found", "text/plain")
                         return self._send(200, path.read_bytes(), "image/png", cache=True)
@@ -594,12 +684,14 @@ def make_handler(app: App):
                     return self._json(app.start_job(parts[2], body))
                 if parts == ["api", "session", "stop"]:
                     return self._json(app.stop_session("dashboard"))
-                if len(parts) == 4 and parts[:2] == ["api", "session"] and parts[3] in ("delete", "delete-recording"):
+                if len(parts) == 4 and parts[:2] == ["api", "session"] and parts[3] in ("delete", "delete-recording", "check"):
                     if not parts[2].isdigit():
                         raise HTTPError(400, "Bad session id.")
                     sid = int(parts[2])
-                    if app.in_session():
-                        raise HTTPError(409, "Wait for the session to finish.")
+                    if app.busy_with(sid):
+                        raise HTTPError(409, "Wait for the session or its analysis to finish.")
+                    if parts[3] == "check":
+                        return self._json(app.save_check(sid, body))
                     return self._json(app.delete_session(sid) if parts[3] == "delete" else app.delete_recording(sid))
                 if parts == ["api", "slot"]:
                     return self._json(app.set_slot(body))

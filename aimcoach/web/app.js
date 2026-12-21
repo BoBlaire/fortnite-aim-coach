@@ -85,9 +85,11 @@ function chart(el, cfg) {
     legend: { show: false },
     cursor: { y: false, drag: { x: false, y: false, setScale: false },
       points: { size: 9, width: 2, fill: () => css("--panel"), stroke: (u, i) => u.series[i].stroke() } },
-    scales: { x: { time: true }, y: { range: cfg.yRange || ((u, min, max) => [0, Math.max(1, max * 1.2)]) } },
+    scales: { x: { time: cfg.xTime !== false, ...(cfg.xRange ? { range: cfg.xRange } : {}) },
+      y: { range: cfg.yRange || ((u, min, max) => [0, Math.max(1, max * 1.2)]) } },
     axes: [
-      { stroke: ink3, font, grid: { show: false }, ticks: { stroke: css("--axis"), width: 1, size: 5 }, space: 70 },
+      { stroke: ink3, font, grid: { show: false }, ticks: { stroke: css("--axis"), width: 1, size: 5 }, space: 70,
+        ...(cfg.xFmt ? { values: (u, v) => v.map(cfg.xFmt) } : {}) },
       { stroke: ink3, font, size: 52, gap: 8, grid: { stroke: css("--grid"), width: 1 }, ticks: { show: false },
         values: (u, v) => v.map(cfg.yFmt || (x => x)) },
     ],
@@ -97,7 +99,7 @@ function chart(el, cfg) {
       const i = u.cursor.idx;
       if (i == null || u.cursor.left == null || u.cursor.left < 0) return hideTip();
       const r = u.over.getBoundingClientRect();
-      showTip(`<div class="tt-time">${fmt.dt(u.data[0][i])}</div>${cfg.tip(u, i)}`, r.left + u.valToPos(u.data[0][i], "x"), r.top + u.cursor.top);
+      showTip(`<div class="tt-time">${cfg.tipHead ? cfg.tipHead(u, i) : fmt.dt(u.data[0][i])}</div>${cfg.tip(u, i)}`, r.left + u.valToPos(u.data[0][i], "x"), r.top + u.cursor.top);
     }] },
   };
   const u = new uPlot(opts, cfg.data, el);
@@ -598,11 +600,13 @@ async function viewSessions(root, arg) {
         starting: [0, "", false, "Starting"], preparing: [0, "", false, "Getting the screen recorder ready"],
         countdown: [data.countdown_s, "get ready", false, "Switch to the game"],
         recording: [len, "left", true, "Recording"], saving: [0, "", false, "Saving the session"],
+        analysing: [0, "", false, "Finding the targets"],
       }[j.phase] || [0, "", false, j.phase];
       const remaining = j.remaining_s || 0;
       $("#ses-run", page).innerHTML = `<div class="runner">${countRing(remaining, P[0], P[1], P[2])}
         <div><h3>${P[3]}${j.phase === "recording" ? ` · ${mmss(remaining)} left` : ""}</h3>
         <p>${j.phase === "recording" ? "Nothing is shown here until the session ends." : esc(j.message)}</p>
+        ${j.phase === "analysing" ? `<p class="small muted">The session is saved. You can play on; the results are ready in about a minute.</p>` : ""}
         ${["countdown", "recording"].includes(j.phase) ? `<button class="btn btn-ghost" id="ses-stop">${ICON.stop}Stop and keep it</button>
           <button class="btn btn-danger" id="ses-x">Discard</button>` : ""}</div></div>`;
       const st = $("#ses-stop", page); if (st) st.onclick = async () => { try { await post("session/stop"); } catch (e) { toast(`Couldn't stop: ${esc(e.message)}`, 7000); } };
@@ -617,10 +621,11 @@ async function viewSessions(root, arg) {
   const list = () => {
     const rows = data.sessions;
     $("#ses-list", page).innerHTML = rows.length ? `<table class="plain"><tr><th>When</th><th>Map</th><th class="n">Length</th>
-      <th class="n">Frames/s</th><th class="n">Missed</th><th class="n">Gaps &gt; 25 ms</th><th class="n">Reports/s</th><th>Status</th></tr>
+      <th class="n">Frames/s</th><th class="n">Missed</th><th class="n">Gaps &gt; 25 ms</th><th class="n">Reports/s</th><th>Targets</th><th>Status</th></tr>
       ${rows.map(r => `<tr class="click" data-s="${r.id}"><td>${fmt.dt(r.created_at)}</td><td>${esc(r.map || "–")}${r.game_version ? ` <span class="small muted">· ${esc(r.game_version)}</span>` : ""}</td>
         <td class="n">${mmss(r.length_s)}</td><td class="n">${r.capture_fps == null ? "–" : r.capture_fps.toFixed(1)}</td><td class="n">${r.missed_frames ?? "–"}</td>
         <td class="n">${r.big_gaps ?? "–"}</td><td class="n">${fmt.hz(r.report_hz)}</td>
+        <td>${targetsCell(r)}</td>
         <td><span class="chip ${r.status}">${STATUS_TEXT[r.status] || esc(r.status)}</span>${r.recording ? "" : ` <span class="small muted">stills only</span>`}</td></tr>`).join("")}</table>`
       : `<div class="chart-empty" style="height:110px">No sessions yet.</div>`;
     $("#ses-list", page).onclick = ev => { const tr = ev.target.closest("[data-s]"); if (tr) location.hash = `#/sessions/${tr.dataset.s}`; };
@@ -641,7 +646,7 @@ async function viewSessions(root, arg) {
 
 async function viewSession(root, id) {
   const s = (await api("session?id=" + id)).session;
-  const d = s.details, cap = d.capture || {}, ctl = d.controller || {};
+  const d = s.details, cap = d.capture || {}, ctl = d.controller || {}, a = s.analysis;
   setCrumbs(`<h1>Session</h1><span class="sub">${fmt.dt(s.created_at)} · ${esc(s.map || "no map name")}</span>`);
   const exp = cap.expected_fps || 165;
   const fpsOk = s.capture_fps != null && s.capture_fps >= 0.8 * exp;
@@ -669,12 +674,16 @@ async function viewSession(root, id) {
       <div class="chart" id="se-gap"></div>
       <div class="legend" style="margin:14px 0 6px"><span><span class="key-line" style="background:var(--s-left)"></span>Left stick tilt (%)</span>
         <span><span class="key-line" style="background:var(--s-right)"></span>Right stick tilt (%)</span></div>
-      <div class="chart" id="se-stick"></div></section>
+      <div class="chart" id="se-stick"></div>
+      ${a ? `<div class="legend" style="margin:14px 0 6px"><span><span class="key-line" style="background:var(--s-left)"></span>Target right (+) / left (−) of the crosshair (px)</span>
+        <span><span class="key-line" style="background:var(--warn)"></span>below (+) / above (−) (px)</span></div>
+      <div class="chart" id="se-aim"></div>` : ""}</section>
+    <section class="panel" id="se-targets"></section>
     <section class="panel"><div class="panel-head"><h2>Stills</h2><span class="hint">${s.crop_px}×${s.crop_px} px from the middle of the screen; kept after the raw frames are deleted.</span></div>
       ${s.stills.length ? `<div class="stills">${s.stills.map(p => `<figure><img loading="lazy" alt="Frame at ${mmss(p.at_s)}" src="/api/session/${s.id}/still/${p.name}"><figcaption>${mmss(p.at_s)}</figcaption></figure>`).join("")}</div>`
         : `<div class="chart-empty" style="height:80px">No stills.</div>`}</section>
     <section class="panel"><div class="panel-head"><h2>Files</h2></div>
-      <p class="small muted">${s.recording ? `The raw frames are on disk in data/sessions/${esc(s.folder)} until the analysis uses them (Milestone 3), or newer sessions push them out.` : "The raw frames are deleted; the stills and all timings are kept."}</p>
+      <p class="small muted">${s.recording ? `The raw frames are on disk in data/sessions/${esc(s.folder)}. They're deleted when you save the check above with nothing marked wrong, or when newer sessions push them out.` : "The raw frames are deleted; the stills, the timings and the target positions are kept."}</p>
       ${s.recording ? `<button class="btn btn-ghost" id="se-delrec">Delete the raw frames</button>` : ""}
       <button class="btn btn-danger" id="se-del">Delete this session</button></section></div>`;
   const page = root.firstElementChild;
@@ -684,14 +693,108 @@ async function viewSession(root, id) {
   chart($("#se-stick", page), { height: 170, data: [x, tl.left, tl.right], yRange: () => [0, 100],
     series: [{ label: "Left", color: css("--s-left"), width: 1.5 }, { label: "Right", color: css("--s-right"), width: 1.5 }],
     yFmt: v => v + "%", tip: (u, i) => tipRow(css("--s-left"), "Left", tl.left[i] + "%") + tipRow(css("--s-right"), "Right", tl.right[i] + "%") + `<div class="small muted">${mmss(tl.t[i])} in</div>` });
-  const act = async (path, done) => {
-    try { const r = await post(path); if (r.ok) done(); else toast(esc(r.message || "Couldn't do that.")); }
+  if (a) {
+    const o = a.offsets, ox = o.t.map(t => s.created_at + t);
+    chart($("#se-aim", page), { height: 170, data: [ox, o.dx, o.dy], yRange: (u, min, max) => { const m = Math.max(40, Math.abs(min), Math.abs(max)) * 1.1; return [-m, m]; },
+      series: [{ label: "Right/left", color: css("--s-left"), width: 1.5 }, { label: "Below/above", color: css("--warn"), width: 1.5 }],
+      yFmt: v => v + " px", tip: (u, i) => (o.dx[i] == null ? `<div class="small muted">no target in view</div>` :
+        tipRow(css("--s-left"), "Right (+) / left (−)", o.dx[i] + " px") + tipRow(css("--warn"), "Below (+) / above (−)", o.dy[i] + " px")) + `<div class="small muted">${mmss(o.t[i])} in</div>` });
+  }
+  const act = async (path, done, body) => {
+    try { const r = await post(path, body); if (r.ok) done(r); else toast(esc(r.message || r.error || "Couldn't do that.")); }
     catch (e) { toast(esc(e.message), 7000); }
   };
+  targetsPanel($("#se-targets", page), s, act);
   const dr = $("#se-delrec", page);
   if (dr) dr.onclick = () => { if (confirm("Delete this session's raw frames? The stills and timings stay.")) act(`session/${s.id}/delete-recording`, () => route(true)); };
   $("#se-del", page).onclick = () => { if (confirm("Delete this session completely? This can't be undone.")) act(`session/${s.id}/delete`, () => { location.hash = "#/sessions"; }); };
-  return {};
+  const onJob = j => {
+    if (!j || !((j.kind === "analyse" && j.params && j.params.id === s.id) || (j.kind === "session" && j.phase === "analysing"))) return;
+    const box = $("#se-targets", page);
+    if (!FINISHED.includes(j.phase)) {
+      box.innerHTML = `<div class="panel-head"><h2>Targets</h2></div><p>${esc(j.message || "Starting the analysis.")}</p>`;
+      return;
+    }
+    if (!takeResult(j)) return;
+    if (j.phase === "done") route(true);
+    else box.insertAdjacentHTML("beforeend", `<div class="callouts">${callout(j.phase === "error" ? "crit" : "info", esc(j.message))}</div>`);
+  };
+  return { mounted() { if (S.job) onJob(S.job); }, onJob };
+}
+
+// The list's "Targets" cell: how much of the session had the target placed, and the check.
+function targetsCell(r) {
+  if (r.seen_pct == null) return `<span class="small muted">${r.recording ? "not analysed" : "–"}</span>`;
+  const found = (r.seen_pct + (r.filled_pct || 0)).toFixed(0) + "%";
+  const chk = r.checked_at == null ? `<span class="chip warnings">check</span>`
+    : r.check_wrong ? `<span class="chip incomplete">${r.check_total - r.check_wrong}/${r.check_total}</span>`
+    : `<span class="chip ok">${r.check_total}/${r.check_total}</span>`;
+  return `${found} ${chk}`;
+}
+
+// Milestone 3 on a session's page: where the target was found, the owner's check, the turn rate.
+function targetsPanel(box, s, act) {
+  const a = s.analysis;
+  if (!a) {
+    box.innerHTML = `<div class="panel-head"><h2>Targets</h2></div>
+      <p class="small muted">${s.recording ? "This session hasn't been analysed yet." : "Recorded before the analysis existed, and its raw frames are gone."}</p>
+      ${s.recording ? `<button class="btn btn-primary" id="se-analyse">${ICON.play}Find the targets</button>` : ""}`;
+    const b = $("#se-analyse", box);
+    if (b) b.onclick = () => startJob("analyse", { id: s.id });
+    return;
+  }
+  const d = a.details, h = d.target_height_px, tr = d.turn || {};
+  const found = a.seen_pct + (a.filled_pct || 0);
+  const checked = a.checked_at != null;
+  const wrong = new Set(a.check_frames.filter(f => f.wrong).map(f => f.name));
+  const turnBody = () => {
+    if (!tr.ok) return callout("info", `<b>Turn rate not measured.</b> ${esc(tr.note || "")}${tr.smallest_tilt_pct != null ? ` The smallest right-stick tilt your pad sent was ${tr.smallest_tilt_pct}%: ${tr.smallest_tilt_pct < 1 ? "it rescales after its own deadzone, so the size of that deadzone can't be read from the values" : "below that it sends 0 (the pad's own deadzone)"}.` : ""}`);
+    const part = (name, c) => c ? `<div class="stat"><div class="stat-label">${name}</div><div class="stat-value">${c.full_speed ?? "–"}<span class="stat-unit">px/s at full tilt</span></div>
+      <div class="stat-foot">starts turning at ${c.starts_at_pct ?? "–"}% tilt · ${c.points} moments</div></div>` : "";
+    return `<div class="hero four">${part("Hip-fire", tr.hip)}${part("Aimed in", tr.aimed)}
+      <div class="stat"><div class="stat-label">Delay</div><div class="stat-value">${tr.delay_ms}<span class="stat-unit">ms</span></div><div class="stat-foot">stick to screen</div></div></div>
+      <div class="chart" id="se-turn"></div><p class="small muted">${esc(tr.note)}</p>`;
+  };
+  box.innerHTML = `<div class="panel-head"><h2>Targets</h2><span class="hint">Detector v${a.version} · ${d.ms_per_frame} ms per frame</span></div>
+    <div class="hero four">
+      <div class="stat"><div class="stat-label">Target placed</div><div class="stat-value">${found.toFixed(1)}<span class="stat-unit">% of frames</span></div>
+        <div class="stat-foot">found ${a.seen_pct}% · filled in ${a.filled_pct}% (short misses)</div></div>
+      <div class="stat"><div class="stat-label">Your check</div><div class="stat-value md">${checked ? `${a.check_total - a.check_wrong} of ${a.check_total} right` : "Not done yet"}</div>
+        <div class="stat-foot">${checked ? (a.check_wrong ? "kept the raw frames so the detector can be improved" : "nothing marked wrong") : "below: mark any frame that's wrong"}</div></div>
+      <div class="stat"><div class="stat-label">Target size</div><div class="stat-value">${h ? Math.round(h.median) : "–"}<span class="stat-unit">px tall</span></div>
+        <div class="stat-foot">${h ? `most between ${Math.round(h.p5)} and ${Math.round(h.p95)} px` : ""}</div></div>
+      <div class="stat"><div class="stat-label">No target</div><div class="stat-value">${(100 - found).toFixed(1)}<span class="stat-unit">%</span></div>
+        <div class="stat-foot">respawns, flicks away, or missed</div></div>
+    </div>
+    <h3 class="section-title">Is this right?</h3>
+    <p class="small muted">${a.check_frames.length} random frames. Green box: target found; yellow: filled in between two found frames; no box: no target found.
+      Click every frame where that's wrong (a box on something else, a visible target without a box, or a box clearly off the target), then save.</p>
+    <div class="stills check" id="se-check">${a.check_frames.map(f => `<figure data-f="${f.name}" class="${wrong.has(f.name) ? "wrong" : ""}" tabindex="0" role="button" aria-pressed="${wrong.has(f.name)}">
+      <img loading="lazy" alt="Check frame at ${mmss(f.at_s)}" src="/api/session/${s.id}/check/${f.name}?v=${Math.round(a.created_at)}"><figcaption>${mmss(f.at_s)}<span class="wrong-tag">wrong</span></figcaption></figure>`).join("")}</div>
+    <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn btn-primary" id="se-save-check">${checked ? "Save the check again" : "Save the check"}</button>
+      ${s.recording ? `<button class="btn btn-ghost" id="se-reanalyse">Analyse again</button>` : ""}</div>
+    <h3 class="section-title" style="margin-top:22px">Turn rate</h3>${turnBody()}`;
+  const grid = $("#se-check", box);
+  const toggle = fig => { fig.classList.toggle("wrong"); fig.setAttribute("aria-pressed", fig.classList.contains("wrong")); };
+  grid.onclick = ev => { const f = ev.target.closest("[data-f]"); if (f) toggle(f); };
+  grid.onkeydown = ev => { if (ev.key === " " || ev.key === "Enter") { const f = ev.target.closest("[data-f]"); if (f) { ev.preventDefault(); toggle(f); } } };
+  $("#se-save-check", box).onclick = () => {
+    const marked = [...grid.querySelectorAll("figure.wrong")].map(f => f.dataset.f);
+    const sure = marked.length || !s.recording || confirm("Nothing marked wrong: the raw frames of this session will be deleted (the target positions, stills and timings stay). Save?");
+    if (sure) act(`session/${s.id}/check`, r => { toast(r.deleted ? "Check saved; the raw frames are deleted." : `Check saved: ${r.total - r.wrong} of ${r.total} right.`); route(true); }, { wrong: marked });
+  };
+  const re = $("#se-reanalyse", box);
+  if (re) re.onclick = () => { if (!checked || confirm("Analyse again? This clears your check.")) startJob("analyse", { id: s.id }); };
+  if (tr.ok) {
+    const xs = [...new Set([...(tr.hip ? tr.hip.curve : []), ...(tr.aimed ? tr.aimed.curve : [])].map(c => c.pct))].sort((p, q) => p - q);
+    const at = (c, p) => { const e = c && c.curve.find(k => k.pct === p); return e ? e.speed : null; };
+    const hip = xs.map(p => at(tr.hip, p)), aim = xs.map(p => at(tr.aimed, p));
+    chart($("#se-turn", box), { height: 200, data: [xs, hip, aim], xTime: false, xRange: () => [0, 100], xFmt: v => v + "%",
+      series: [{ label: "Hip-fire", color: css("--s-left"), width: 2 }, { label: "Aimed in", color: css("--s-right"), width: 2 }],
+      yFmt: v => v + " px/s", tipHead: (u, i) => `${xs[i]}% tilt`,
+      tip: (u, i) => tipRow(css("--s-left"), "Hip-fire", hip[i] == null ? "–" : hip[i] + " px/s") + tipRow(css("--s-right"), "Aimed in", aim[i] == null ? "–" : aim[i] + " px/s") });
+  }
 }
 
 // ---------------------------------------------------------------- router

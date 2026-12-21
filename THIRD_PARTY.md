@@ -33,10 +33,10 @@ The research behind these, with quotes and how sure each source is, is in
 
 ## Packages
 
-Sessions (Milestone 2) and the capture test (`tools/capture_spike.py`) use
-these packages, installed in the project's own `.venv`, each one approved by
+Sessions (Milestone 2), target detection (Milestone 3: numpy only) and the
+capture test (`tools/capture_spike.py`) use these packages, installed in the project's own `.venv`, each one approved by
 the owner (2026-12-12). Everything else in the app is Python's standard library,
-and the app still runs without them (sessions are then switched off):
+and the app still runs without them (sessions and analysis are then switched off):
 
 | Package | Version | Licence | Publisher | Used for |
 |---|---|---|---|---|

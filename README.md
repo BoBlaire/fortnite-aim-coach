@@ -1,8 +1,8 @@
 # Fortnite Aim Coach
 
-A passive coach for controller aim in Fortnite Creative aim maps. It records your controller and a small crop of the screen while you play. Later milestones will score your aim and suggest settings.
+A passive coach for controller aim in Fortnite Creative aim maps. It records your controller and a small crop of the screen while you play, then finds the target in every frame. Later milestones will score your aim and suggest settings.
 
-**Status:** milestone 2 of 6.
+**Status:** milestone 3 of 6.
 
 ## What it does now
 
@@ -10,6 +10,7 @@ A passive coach for controller aim in Fortnite Creative aim maps. It records you
 - Measures your pad's real report rate.
 - **Deadzone test:** measures how far your sticks drift at rest and after flicks, and suggests a starting deadzone.
 - Records 2-minute sessions with the controller and the screen on one clock, accurate to the microsecond.
+- Finds the target in every recorded frame (about 93% of frames on the owner's aim map), and shows random frames for you to check by eye.
 
 ## What it never does
 
@@ -25,13 +26,13 @@ It only reads. It never sends or remaps inputs, never touches Fortnite's process
 
 This opens the dashboard at http://127.0.0.1:8788. Recording sessions also needs three packages in a `.venv`; see [DETAILS.md](DETAILS.md#setup).
 
-Tests: `py -3.13 -X utf8 -m unittest discover -s tests -v`
+Tests: `.venv\Scripts\python -X utf8 -m unittest discover -s tests -v`
 
 ## Roadmap
 
 1. ✅ Controller logger and deadzone test
 2. ✅ Screen capture and timestamp sync
-3. Target calibration and detection
+3. ✅ Target calibration and detection
 4. Metrics and scoring
 5. Full dashboard
 6. Suggestions and A/B testing

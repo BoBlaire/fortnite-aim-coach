@@ -38,7 +38,7 @@ crop_px = 480                     # square crop around the crosshair (3440x1440 
 fps = 165                         # frame rate to expect: your refresh rate and Fortnite's limit
 big_gap_ms = 25.0                 # gaps between frames longer than this are reported
 keep_recordings = 3               # raw frames of only the newest N sessions stay on disk
-delete_video_after_analysis = true   # from Milestone 3: delete the raw frames once analysed
+delete_video_after_analysis = true   # delete the raw frames once you've checked the analysis with nothing marked wrong
 keep_sample_frames = 12           # small stills kept per session for the results page
 
 [hotkeys]
@@ -50,3 +50,10 @@ stop = "F10"
 length_s = 120                    # recording length; F10 or the Stop button ends it early
 countdown_s = 3                   # beeps before the recording starts
 beeps = true                      # countdown, start and end beeps (the only signal during play)
+
+[analysis]
+# Milestone 3: after a session is saved, every frame is searched for the target (about 40 s
+# for 2 minutes of footage). Needs the .venv packages, like sessions.
+auto = true                       # analyse each session right after it's saved
+check_frames = 16                 # random frames shown with their boxes for you to check
+fill_gaps_ms = 50.0               # a target missing this long or less between two matching boxes is filled in

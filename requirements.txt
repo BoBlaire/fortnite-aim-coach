@@ -2,9 +2,10 @@
 # ctypes (XInput), multiprocessing, sqlite3, tomllib, http.server, unittest.
 # Packages are added only after the owner says yes to each one.
 #
-# Sessions (Milestone 2) and the capture test use these, approved 2026-12-12,
+# Sessions (Milestone 2), target detection (Milestone 3: numpy) and the capture
+# test use these, approved 2026-12-12,
 # installed in the project's own .venv (see README "Setup"); aim.cmd uses .venv
-# first. Without them everything but sessions works:
+# first. Without them everything but sessions and analysis works:
 #   dxcam==0.3.0      MIT, by ra1nty: screen reading (DXGI Desktop Duplication)
 #   numpy==2.5.5      BSD-3-Clause: needed by dxcam
 #   comtypes==1.5.0   MIT: needed by dxcam

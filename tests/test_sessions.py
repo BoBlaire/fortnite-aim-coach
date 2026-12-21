@@ -240,12 +240,13 @@ def session_cfg(d: Path, extra: str = ""):
 
 
 class SessionHarness:
-    def __init__(self, capture_kw=None):
+    def __init__(self, capture_kw=None, extra=""):
         self.capture_kw = capture_kw or {}
+        self.extra = extra
 
     def __enter__(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.cfg = session_cfg(Path(self.tmp.name))
+        self.cfg = session_cfg(Path(self.tmp.name), self.extra)
         c = db.connect(self.cfg.db_path)
         dev = db.upsert_device(c, "xinput", 0x045E, 0x02E0, "pad", "wireless")
         c.close()

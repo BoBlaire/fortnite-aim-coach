@@ -326,6 +326,11 @@ table.plain tr.click:hover td { background: var(--raised); }
 .chip.warnings { color: var(--warn); }
 .chip.incomplete { color: var(--crit-ink); }
 .back { color: var(--ink-3); text-decoration: none; font-size: 13px; }
+.stills.check figure { cursor: pointer; border-radius: 10px; outline-offset: 2px; }
+.stills.check figure:focus-visible { outline: 2px solid var(--ink-3); }
+.stills.check figure.wrong img { outline: 3px solid var(--crit); outline-offset: -3px; }
+.stills.check .wrong-tag { display: none; margin-left: 8px; color: var(--crit-ink); font-weight: 600; }
+.stills.check figure.wrong .wrong-tag { display: inline; }
 .back:hover { color: var(--ink); }
 @media (max-width: 1280px) {
   .grid-main { grid-template-columns: 1fr; }

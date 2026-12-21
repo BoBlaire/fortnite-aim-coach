@@ -84,6 +84,19 @@ MIGRATIONS: list[str] = [
         frames BLOB NOT NULL               -- frame times, packed (see aimcoach/capture/frames.py)
     );
     """,
+    # 4: Milestone 3 - where the target is in every frame, and the owner's check of it
+    """
+    CREATE TABLE analyses (
+        session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,          -- detector version (aimcoach/analysis/targets.py VERSION)
+        created_at REAL NOT NULL,
+        frames INTEGER NOT NULL,
+        seen_pct REAL, filled_pct REAL,    -- share of frames with the target found / filled in
+        check_total INTEGER, check_wrong INTEGER, checked_at REAL,   -- the owner's check (NULL until done)
+        details TEXT,                      -- JSON: check frames and marks, turn rate, timings
+        targets BLOB NOT NULL              -- per frame: box + flag, packed (see analysis/targets.py TRACK)
+    );
+    """,
 ]
 
 
@@ -248,8 +261,10 @@ def _session_row(r) -> dict:
 
 
 def list_sessions(conn, limit: int = 200) -> list[dict]:
-    rows = conn.execute("SELECT s.*, COALESCE(d.label, d.name) AS device FROM sessions s "
-                        "LEFT JOIN devices d ON d.id = s.device_id ORDER BY s.created_at DESC LIMIT ?", (limit,))
+    rows = conn.execute("SELECT s.*, COALESCE(d.label, d.name) AS device, a.seen_pct, a.filled_pct, "
+                        "a.check_total, a.check_wrong, a.checked_at, a.version AS analysis_version FROM sessions s "
+                        "LEFT JOIN devices d ON d.id = s.device_id LEFT JOIN analyses a ON a.session_id = s.id "
+                        "ORDER BY s.created_at DESC LIMIT ?", (limit,))
     out = []
     for r in rows:
         item = _session_row(r)
@@ -293,6 +308,7 @@ def delete_session(conn, session_id: int) -> str | None:
         r = conn.execute("SELECT folder FROM sessions WHERE id = ?", (session_id,)).fetchone()
         if r is None:
             return None
+        conn.execute("DELETE FROM analyses WHERE session_id = ?", (session_id,))
         conn.execute("DELETE FROM session_data WHERE session_id = ?", (session_id,))
         conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         return r["folder"]
@@ -300,3 +316,39 @@ def delete_session(conn, session_id: int) -> str | None:
 
 def session_folders(conn) -> set[str]:
     return {r[0] for r in conn.execute("SELECT folder FROM sessions")}
+
+
+# -- analyses (Milestone 3) ------------------------------------------------------------
+def save_analysis(conn, session_id: int, row: dict, details: dict, targets: bytes) -> None:
+    """Replaces any earlier analysis of the session (a re-run clears the owner's check)."""
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO analyses (session_id, version, created_at, frames, seen_pct, "
+                     "filled_pct, check_total, check_wrong, checked_at, details, targets) "
+                     "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)",
+                     (session_id, row["version"], row["created_at"], row["frames"], row["seen_pct"],
+                      row["filled_pct"], json.dumps(details), targets))
+
+
+def get_analysis(conn, session_id: int, with_targets: bool = False) -> dict | None:
+    cols = "*" if with_targets else ("session_id, version, created_at, frames, seen_pct, filled_pct, "
+                                     "check_total, check_wrong, checked_at, details")
+    r = conn.execute(f"SELECT {cols} FROM analyses WHERE session_id = ?", (session_id,)).fetchone()
+    if r is None:
+        return None
+    item = dict(r)
+    item["details"] = json.loads(item.get("details") or "{}")
+    return item
+
+
+def set_check(conn, session_id: int, total: int, wrong: list[str], at: float) -> bool:
+    """The owner's check: which of the shown frames were wrong. False when there's no analysis."""
+    with conn:
+        r = conn.execute("SELECT details FROM analyses WHERE session_id = ?", (session_id,)).fetchone()
+        if r is None:
+            return False
+        details = json.loads(r["details"] or "{}")
+        details.setdefault("check", {})["wrong"] = sorted(wrong)
+        conn.execute("UPDATE analyses SET check_total = ?, check_wrong = ?, checked_at = ?, details = ? "
+                     "WHERE session_id = ?", (total, len(wrong), at, json.dumps(details), session_id))
+        return True
+
