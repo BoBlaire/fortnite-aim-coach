@@ -17,7 +17,7 @@ import struct
 import time
 from pathlib import Path
 
-from . import db, sessions
+from . import db, profiles, sessions
 from .capture import frames as fr
 
 log = logging.getLogger("analyse")
@@ -168,8 +168,10 @@ def score(conn, session_id: int) -> dict:
     samples = np.array(sessions.unpack_samples(data.get("samples") or b""), np.int64).reshape(-1, 9)
     t0 = data.get("t_start_ns")
     t_end = t0 + int(s["length_s"] * 1e9) if t0 is not None else None
-    m = metrics.compute(b[:len(times)], flag[:len(times)], times, samples, int(s["crop_px"]), t0, t_end)
-    db.save_score(conn, session_id, metrics.VERSION, a["version"], m)
+    pv = profiles.version(conn, s["profile_version_id"]) if s.get("profile_version_id") else None
+    m = metrics.compute(b[:len(times)], flag[:len(times)], times, samples, int(s["crop_px"]), t0, t_end,
+                        settings=pv["settings"] if pv else None)
+    db.save_score(conn, session_id, metrics.VERSION, a["version"], m, s.get("profile_version_id"))
     return m
 
 
@@ -209,7 +211,8 @@ def save_check(conn, cfg, session_id: int, wrong: list, delete_video: bool) -> d
 
 def offsets(blob: bytes, records, t_start_ns: int, t_end_ns: int, crop_px: int, buckets: int = 1500) -> dict:
     """Where the target's centre was relative to the crosshair (the middle of the crop), per
-    time bucket: px right (+) / left (-) and below (+) / above (-). None where no target."""
+    time bucket: px right (+) / left (-) and below (+) / above (-), and the horizontal distance
+    in the target's own widths (dist_w). None where no target."""
     rows = list(TRACK.iter_unpack(blob))
     span = max(1, t_end_ns - t_start_ns)
     sums: dict[int, list] = {}
@@ -218,15 +221,17 @@ def offsets(blob: bytes, records, t_start_ns: int, t_end_ns: int, crop_px: int, 
         if not flag:
             continue
         k = min(buckets - 1, max(0, (rec[0] - t_start_ns) * buckets // span))
-        e = sums.setdefault(k, [0.0, 0.0, 0])
+        e = sums.setdefault(k, [0.0, 0.0, 0, 0.0])
         e[0] += (x0 + x1) / 2 - half
         e[1] += (y0 + y1) / 2 - half
         e[2] += 1
-    t, dx, dy = [], [], []
+        e[3] += abs((x0 + x1) / 2 - half) / max(1, x1 - x0 + 1)
+    t, dx, dy, dist = [], [], [], []
     for k in range(buckets):
         t.append(round(k * span / buckets / 1e9, 3))
         e = sums.get(k)
         dx.append(None if e is None else round(e[0] / e[2], 1))
         dy.append(None if e is None else round(e[1] / e[2], 1))
-    return {"t": t, "dx": dx, "dy": dy}
+        dist.append(None if e is None else round(e[3] / e[2], 2))
+    return {"t": t, "dx": dx, "dy": dy, "dist_w": dist}
 

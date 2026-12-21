@@ -571,7 +571,7 @@ class SessionFileTests(unittest.TestCase):
                 (root / name).mkdir(parents=True)
             c = db.connect(cfg.db_path)
             db.save_session(c, {k: 0 for k in db.SESSION_COLS} | {"folder": "20261212-150000", "device_id": None,
-                                                                   "status": "ok"}, {}, 0, b"", b"")
+                                                                   "status": "ok", "profile_version_id": None}, {}, 0, b"", b"")
             removed = sessions.cleanup_orphans(c, root)
             c.close()
             self.assertEqual(removed, ["20261212-150100"])

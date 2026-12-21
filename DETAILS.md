@@ -4,12 +4,13 @@ A passive coach for controller aim in Fortnite Creative aim maps. It reads your
 controller and a small crop of your screen while you play, then scores your aim
 afterwards and suggests settings changes.
 
-**Status: Milestone 4 of 6.** Built: the controller logger, live stick view,
+**Status: Milestone 5 of 6.** Built: the controller logger, live stick view,
 report-rate and deadzone tests (Milestone 1); recorded sessions, with the
 controller and the screen crop on one clock (Milestone 2); finding the target in
 every frame, with a check you do by eye (Milestone 3); aim metrics and a
-session score (Milestone 4). Not yet built: the full dashboard with trends,
-and suggestions.
+session score (Milestone 4); the dashboard: Home with the score trend, settings
+profiles with versions, Calibration, and per-pad history (Milestone 5). Not
+yet built: suggestions and A/B testing.
 
 ## What it never does
 
@@ -344,9 +345,71 @@ showed.
 time at full tilt (95% or more; a lot of it hints the look speed is too low),
 and left/right reversals per second (beyond 15% tilt).
 
+**Added in Milestone 5 (metrics v2):**
+- **Average and worst miss:** the worst is the 95th percentile; the single
+  worst frame is noise.
+- **Jitter:** how much the horizontal error wobbles around its own 100 ms
+  average near the target, as % of a target width. Smooth tracking of a walking
+  target barely raises it; fast small back-and-forth does.
+- **Undershoot on re-finds:** the approach's closing speed fell under 20% of
+  its peak for 50 ms or more while still more than half a width away, then it
+  moved on.
+- **With the session's profile:** the share of right-stick movement at or under
+  the Tweak Zone, and at or under the game's right dead zone (input the game
+  ignores). Approximate: raw tilt is compared with the slider values, and
+  Fortnite doesn't publish the exact shape of either.
+
+**Not measured:**
+- **Reaction time** (target appears → stick starts moving): your right stick is
+  almost never at rest when a target comes into view, so there's no start to
+  time.
+- **Drift at rest:** the deadzone test measures that.
+
 **Clean-up first:** before anything is measured, a box that jumps away for 1–3
 frames and comes back (the muzzle flash at the left edge) is replaced (detector
 v3). Otherwise every such frame would look like a flick.
+
+### Profiles (Milestone 5)
+
+A profile is your Fortnite controller settings, typed in on the **Profiles**
+page. Fortnite keeps controller settings online, and the app never reads the
+game's files.
+
+- **Fields:** the settings with their own field are named as on the settings
+  screen (`aimcoach/profiles.py`, `FIELDS`). Anything else goes under "Other
+  settings" as a name and a value.
+- **Versions:** saving changed settings makes a new version and leaves the old
+  one as it was. Saving the same settings again makes none. Each version shows
+  what changed from the one before, plus your optional note.
+- **Linked to sessions:** the start form picks the profile (the current one by
+  default), and the session keeps that profile's latest version. A session's
+  map, game version and profile version can be changed afterwards under "About
+  this session". Changing the profile re-scores the session, because the Tweak
+  Zone and dead-zone numbers use it.
+
+### The other pages (Milestone 5)
+
+- **Home** (the start page):
+  - the latest and best score, the current profile, and the latest re-find time;
+  - the score over time, with the profile, map and game version of each point;
+  - a note wherever the game version changed (review F16: scores across a patch
+    may not compare);
+  - recent sessions.
+- **Session page:**
+  - "About this session" (map, version, profile);
+  - one chart of right-stick tilt against crosshair-to-target distance, in
+    target widths;
+  - the re-find list (the spec's flick list), with first touch, settle time,
+    overshoot, undershoot, corrections and path for each.
+- **Calibration:** one row per map: how much of each session had the target
+  placed, how many sessions you've checked and how many check frames were right,
+  the usual target size, and links to the sessions still to check. Detection
+  learns each frame's backdrop by itself, so your check on each session's page
+  is the calibration step. The spec's click-a-target colour picker isn't needed
+  for this map.
+- **Devices:** each controller's own report-rate and deadzone history, so a new
+  pad's numbers don't mix with an old one's.
+- **A/B compare** comes with Milestone 6, together with the statistics it needs.
 
 ## Capture test (before Milestone 2)
 
@@ -417,6 +480,7 @@ aimcoach/
     logger.py           the logger process
     manager.py          main-process side: latest state, history, recorders
   analyse.py            Milestone 3 run: every frame, the check pictures, the owner's check
+  profiles.py           Milestone 5: settings profiles and their versions
   analysis/
     deadzone.py         deadzone test maths
     rates.py            report-rate maths
@@ -438,5 +502,5 @@ data/                   database, logs and sessions/ (created on first run, not
 2. ✅ Screen capture (DXGI) + timestamp sync
 3. ✅ Target calibration + detection
 4. ✅ Metrics + scoring (unit-tested with synthetic flicks)
-5. Full dashboard: sessions, profiles, runs
+5. ✅ Full dashboard: sessions, profiles, runs
 6. Suggestions + A/B testing

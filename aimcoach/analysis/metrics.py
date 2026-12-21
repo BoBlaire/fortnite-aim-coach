@@ -21,6 +21,12 @@ or a pause doesn't weigh more than it showed):
   miss_widths      how far the target's centre is from the crosshair, horizontally, in
                    target widths (median while in view). bias: the signed median; + means
                    the crosshair sits left of the target's centre.
+  miss_mean, miss_p95  the average and the worst (95th percentile; the single worst frame is
+                   noise) horizontal miss in target widths, while in view.
+  jitter           shakiness around the target: how much the horizontal error wobbles around
+                   its own 100 ms average, while within 1.5 widths of the target (RMS, % of a
+                   target width). Moving targets and smooth tracking barely raise it; fast
+                   small back-and-forth does.
   aim_height       where on the body the crosshair is (0 top of the box, 1 the feet), while
                    it's horizontally on the target.
   crossings        passing through the target: from more than half a width on one side to
@@ -33,6 +39,10 @@ or a pause doesn't weigh more than it showed):
                    speed" part is left out, because the targets keep moving);
     overshoot      after the first touch, it passed to the other side by more than half
                    a width before settling (review B4);
+    undershoot     before the first touch, the approach stalled short of the target: its
+                   closing speed fell under 20% of its peak for 50 ms or more while still more
+                   than half a width away, then it moved on (the spec's "stops short, then
+                   nudges forward");
     corrections    turns in the error's direction of travel before settling: reversals of
                    its speed (Meyer et al. 1988 via Fradet 2008, review B2), counted only
                    above a noise floor;
@@ -45,6 +55,13 @@ or a pause doesn't weigh more than it showed):
   stick            the right stick's tilt while a target is in view, the share of that time
                    at full tilt (95%+; a lot of it hints the look speed is too low), and its
                    left/right reversals per second (beyond 15% tilt).
+  settings         with the session's profile: the share of right-stick movement (tilt above
+                   0) within the Tweak Zone, and below the game's right-stick dead zone (input
+                   the game ignores). Approximate: the raw tilt is compared with the slider
+                   values, and Fortnite doesn't publish the exact shape of either.
+  not measured     reaction time (target appears -> stick starts moving): the owner's right
+                   stick is almost never at rest when a target comes into view, so there is no
+                   start to time. Drift at rest: the deadzone test measures it.
 """
 
 from __future__ import annotations
@@ -53,7 +70,7 @@ import numpy as np
 
 from .targets import despike
 
-VERSION = 1
+VERSION = 2
 STICK = 32767.0
 RX, RY, LT = 7, 8, 3              # columns of a session sample (aimcoach/sessions.py SAMPLE)
 MAX_FRAME_S = 0.05
@@ -112,11 +129,12 @@ def refinds(ex: np.ndarray, expx: np.ndarray, on: np.ndarray, vis: np.ndarray, t
         ts = (t[seg] - t[s0]) / 1e9
         e, ep, o = ex[seg], expx[seg], on[seg]
         item = {"t_s": None, "start_widths": _r(abs(e[0]), 2), "start_px": _r(abs(ep[0]), 0),
-                "first_on_ms": None, "settle_ms": None, "overshoot": False, "corrections": 0,
-                "path": None, "end_px": None}
+                "first_on_ms": None, "settle_ms": None, "overshoot": False, "undershoot": False,
+                "corrections": 0, "path": None, "end_px": None}
         hits = np.nonzero(o)[0]
         if len(hits):
             item["first_on_ms"] = _r(ts[hits[0]] * 1000, 0)
+            item["undershoot"] = stalled(np.abs(ep[:hits[0] + 1]), ts[:hits[0] + 1], np.abs(ep[0] / e[0]) if e[0] else 0)
         settle = None
         for k in hits:                                  # on, and stays on for SETTLE_S
             stay = np.nonzero(ts >= ts[k] + SETTLE_S)[0]
@@ -143,6 +161,49 @@ def refinds(ex: np.ndarray, expx: np.ndarray, on: np.ndarray, vis: np.ndarray, t
     return out
 
 
+def stalled(dist_px: np.ndarray, ts: np.ndarray, width_px: float, share: float = 0.2,
+            min_s: float = 0.05) -> bool:
+    """The approach (distance to the target over time) paused short of it: closing speed under
+    `share` of its peak for `min_s` or longer, while more than half a width away."""
+    if len(dist_px) < 4 or width_px <= 0:
+        return False
+    dt = np.diff(ts)
+    dt[dt <= 0] = 1e-3
+    closing = -np.diff(dist_px) / dt
+    peak = closing.max()
+    if peak <= 0:
+        return False
+    after = int(np.argmax(closing))
+    slow = (closing < share * peak) & (dist_px[1:] > 0.5 * width_px)
+    start = None
+    for k in range(after + 1, len(slow)):
+        if slow[k]:
+            start = k if start is None else start
+            if ts[k + 1] - ts[start] >= min_s:
+                return True
+        else:
+            start = None
+    return False
+
+
+def jitter(ex: np.ndarray, vis: np.ndarray, half: int = 7, near: float = 1.5) -> float | None:
+    """RMS (in target widths) of the horizontal error around its own moving average of
+    2*half+1 frames (about 100 ms), where all those frames see the target and it's near."""
+    n = len(ex)
+    if n < 2 * half + 1:
+        return None
+    x = np.where(vis, ex, 0.0)
+    cs = np.concatenate([[0.0], np.cumsum(x)])
+    cv = np.concatenate([[0], np.cumsum(vis.astype(int))])
+    i = np.arange(half, n - half)
+    full = (cv[i + half + 1] - cv[i - half]) == 2 * half + 1
+    avg = (cs[i + half + 1] - cs[i - half]) / (2 * half + 1)
+    sel = full & (np.abs(ex[i]) <= near)
+    if sel.sum() < 30:
+        return None
+    return float(np.sqrt(np.mean((ex[i][sel] - avg[sel]) ** 2)))
+
+
 def throughput(items: list[dict]) -> dict | None:
     done = [i for i in items if i["settle_ms"] and i["start_px"]]
     if len(done) < 10:
@@ -159,9 +220,10 @@ def throughput(items: list[dict]) -> dict | None:
 
 
 def compute(boxes: np.ndarray, flag: np.ndarray, times_ns, samples, crop_px: int,
-            t_start_ns: int | None = None, t_end_ns: int | None = None) -> dict:
+            t_start_ns: int | None = None, t_end_ns: int | None = None, settings: dict | None = None) -> dict:
     """All metrics of one session. boxes/flag as stored by the analysis; samples as in
-    sessions.SAMPLE (rows), times_ns: each frame's present time."""
+    sessions.SAMPLE (rows), times_ns: each frame's present time; settings: the session's
+    profile version (aimcoach/profiles.py), or None."""
     b = np.array(boxes, np.int32).reshape(-1, 4)
     f = np.array(flag, np.uint8)
     t = np.asarray(times_ns, np.int64)[:len(f)]
@@ -218,6 +280,9 @@ def compute(boxes: np.ndarray, flag: np.ndarray, times_ns, samples, crop_px: int
         aimed_share=_r(100 * float(w[aimed].sum()) / total) if total > 0 else None,
         halves=[_r(x) for x in halves],
         miss_widths=_med(np.abs(ex[vis]), 2), miss_p75=_r(float(np.percentile(np.abs(ex[vis]), 75)), 2) if vis.any() else None,
+        miss_mean=_r(float(np.abs(ex[vis]).mean()), 2) if vis.any() else None,
+        miss_p95=_r(float(np.percentile(np.abs(ex[vis]), 95)), 2) if vis.any() else None,
+        jitter_pct=_r(100 * j, 1) if (j := jitter(ex, vis)) is not None else None,
         bias=_med(ex[vis], 2),
         aim_height=_med(((c - b[:, 1]) / height)[hin], 2),
         above_head=_r(100 * float((c < b[:, 1])[hin].mean())) if hin.any() else None,
@@ -226,11 +291,30 @@ def compute(boxes: np.ndarray, flag: np.ndarray, times_ns, samples, crop_px: int
                  "first_on_ms": _med(first, 0), "first_on_p75": _r(float(np.percentile(first, 75)), 0) if first else None,
                  "settle_ms": _med(settle, 0), "settled": len(settle),
                  "overshoot_pct": _r(100 * sum(i["overshoot"] for i in touched) / len(touched)) if touched else None,
+                 "undershoot_pct": _r(100 * sum(i["undershoot"] for i in touched) / len(touched)) if touched else None,
                  "corrections": _med([i["corrections"] for i in items if i["settle_ms"] is not None], 1),
                  "path": _med([i["path"] for i in items if i["path"]], 2),
                  "throughput": throughput(items), "list": items[:200]},
         stick={"tilt_in_view": _med(tilt[vis] * 100, 0),
                "full_tilt_pct": _r(100 * float(w[vis & (tilt >= 0.95)].sum()) / tv) if tv > 0 else None,
                "reversals_per_s": _r(flips / span_s, 2) if span_s else None},
+        settings=settings_use(settings, tilt, vis, w),
     )
+    return out
+
+
+def settings_use(settings: dict | None, tilt: np.ndarray, vis: np.ndarray, w: np.ndarray) -> dict | None:
+    """With a profile: where the right stick's movement fell against its settings."""
+    if not settings:
+        return None
+    moving = vis & (tilt > 0)
+    tm = float(w[moving].sum())
+    out = {"moving_s": _r(tm, 1)}
+    tz, dz = settings.get("tweak_zone"), settings.get("deadzone_right")
+    if tm > 0 and isinstance(tz, (int, float)):
+        out["tweak_zone"] = tz
+        out["in_tweak_zone_pct"] = _r(100 * float(w[moving & (tilt * 100 <= tz)].sum()) / tm)
+    if tm > 0 and isinstance(dz, (int, float)):
+        out["deadzone"] = dz
+        out["under_deadzone_pct"] = _r(100 * float(w[moving & (tilt * 100 <= dz)].sum()) / tm)
     return out

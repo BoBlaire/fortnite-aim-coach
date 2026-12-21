@@ -51,6 +51,22 @@ Date: 2026-12-12. Reviewed version: 0.1.0 (Milestone 1 of 6). No code was change
 
 - **Milestone 4 (metrics + scoring): built 2026-12-21.** The prototype on the real footage showed the owner's map is a **tracking drill**: the dummies can't be killed (damage climbs to 864 on one), and only 5 of 49 times a dummy went out of view in session 2 were near the crosshair (the rest slid off the edge). So the headline is **time on target over the whole session** (losing the target counts against it). B1–B4 apply to re-finding a target after losing it; B3 throughput is labelled approximate. `aimcoach/analysis/metrics.py` works from the saved target track and the controller, not the raw frames, so every session is re-scored when the definitions change (a `scores` table, migration 5). Detector v3 first replaces boxes that jump away for 1–3 frames (the muzzle flash; about 50 frames a session). Session 2: score 36.5% (39.2% while in view), re-find first touch 196 ms median, typical miss 0.76 widths, aim at belt height, ≈2.2 bits/s. Session 1: 23.0%. 13 new metric tests on synthetic tracks with known answers, plus storage and re-scoring tests (162 in all). One definition was fixed by a failing test: "passing through" was counted at most once per 300 ms, which hid real fast swings; now 100 ms.
 
+- **Milestone 5 (dashboard): built 2026-12-21.** The pages from the build spec:
+  - **Home:** latest and best score, the current profile, the score trend with each point's profile, map and game version, a note where the game version changed (F16), and recent sessions (B9).
+  - **Profiles:** the owner's Fortnite controller settings, typed in. Editing saves a new version; the history shows what changed. Every session keeps the version it was played with, and a session's map, version and profile can be set afterwards (both earlier sessions were recorded blank). Migration 6.
+  - **Run detail:** one chart of right-stick tilt against crosshair-to-target distance, and the re-find (flick) list.
+  - **Calibration:** per map, how detection did and which sessions still need the owner's check.
+  - **Devices:** each pad's own report-rate and deadzone history.
+
+  Metrics v2 adds the spec's missing ones: average and worst miss, jitter, undershoot, and (with a profile) the share of right-stick movement inside the Tweak Zone and under the dead zone. Old sessions re-score automatically.
+  **Differences from the spec, on purpose:**
+  - The headline stays time on target. The spec asked for a 0–100 blend plus flick, tracking and stability sub-scores; Milestone 4 chose not to invent weights, and the three areas are shown separately with how each is measured.
+  - A/B compare moves to Milestone 6, with its statistics.
+  - Calibration is the check grid, because the detector learns the backdrop itself; there's no click-a-target colour picker.
+  - Reaction time isn't measured: the right stick is almost never at rest when a target appears.
+
+  **Found in the app check:** "Add a setting" redrew the profile form and dropped the typed name, so saving failed. Fixed and checked again. **Profile fields:** they follow the 2026-12-12 settings screenshot; the owner's settings changed since, and they're re-matched when the new screenshots come. 9 new tests (171 in all).
+
 ## 1. Summary: the top 5
 
 1. **The passive rules hold.** Nothing in the code sends input, emulates or passes through a controller, touches Fortnite's process, memory or files, draws an overlay or runs macros. The only Windows calls are XInput *Get* calls, including the read-only ordinal 108 for vendor and product ids. Both audits searched for `XInputSetState`, `SendInput`, ViGEm, HID writes, `OpenProcess`, memory access, hooks and Fortnite paths, and found none. There is no Critical finding. One related item: the logger process can outlive the app after a hard kill (finding F7), which goes against "no background process", so it is fixed in Batch 1.

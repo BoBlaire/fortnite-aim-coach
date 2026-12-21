@@ -110,6 +110,26 @@ MIGRATIONS: list[str] = [
         details TEXT                       -- JSON: every metric (analysis/metrics.py)
     );
     """,
+    # 6: Milestone 5 - settings profiles with versions; each session keeps the version it used
+    """
+    CREATE TABLE profiles (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        created_at REAL NOT NULL
+    );
+    CREATE UNIQUE INDEX profiles_name ON profiles (lower(name));
+    CREATE TABLE profile_versions (
+        id INTEGER PRIMARY KEY,
+        profile_id INTEGER NOT NULL REFERENCES profiles(id),
+        version INTEGER NOT NULL,          -- 1, 2, ... per profile; an edit adds one, never changes one
+        created_at REAL NOT NULL,
+        settings TEXT NOT NULL,            -- JSON: the fields of aimcoach/profiles.py FIELDS + "extra"
+        note TEXT,
+        UNIQUE (profile_id, version)
+    );
+    ALTER TABLE sessions ADD COLUMN profile_version_id INTEGER REFERENCES profile_versions(id);
+    ALTER TABLE scores ADD COLUMN profile_version_id INTEGER;   -- the settings the score was made with
+    """,
 ]
 
 
@@ -252,7 +272,7 @@ def rate_history(conn, device_id: int, limit: int = 50) -> list[dict]:
 # -- sessions (Milestone 2) -----------------------------------------------------------
 SESSION_COLS = ("device_id", "created_at", "folder", "map", "game_version", "planned_s", "length_s", "status",
                 "stopped_by", "crop_px", "frames", "capture_fps", "missed_frames", "big_gaps", "max_gap_ms",
-                "reports", "report_hz")
+                "reports", "report_hz", "profile_version_id")
 
 
 def save_session(conn, row: dict, details: dict, t_start_ns: int, samples: bytes, frames: bytes) -> int:
@@ -260,7 +280,7 @@ def save_session(conn, row: dict, details: dict, t_start_ns: int, samples: bytes
     with conn:
         cur = conn.execute(f"INSERT INTO sessions ({', '.join(SESSION_COLS)}, details) "
                            f"VALUES ({', '.join('?' * (len(SESSION_COLS) + 1))})",
-                           tuple(row[k] for k in SESSION_COLS) + (json.dumps(details),))
+                           tuple(row.get(k) for k in SESSION_COLS) + (json.dumps(details),))   # no profile = NULL
         sid = cur.lastrowid
         conn.execute("INSERT INTO session_data (session_id, t_start_ns, samples, frames) VALUES (?, ?, ?, ?)",
                      (sid, t_start_ns, samples, frames))
@@ -276,9 +296,12 @@ def _session_row(r) -> dict:
 def list_sessions(conn, limit: int = 200) -> list[dict]:
     rows = conn.execute("SELECT s.*, COALESCE(d.label, d.name) AS device, a.seen_pct, a.filled_pct, "
                         "a.check_total, a.check_wrong, a.checked_at, a.version AS analysis_version, "
-                        "sc.score, sc.on_in_view, sc.refind_ms FROM sessions s "
+                        "sc.score, sc.on_in_view, sc.refind_ms, pr.id AS profile_id, pr.name AS profile, "
+                        "pv.version AS profile_version FROM sessions s "
                         "LEFT JOIN devices d ON d.id = s.device_id LEFT JOIN analyses a ON a.session_id = s.id "
                         "LEFT JOIN scores sc ON sc.session_id = s.id "
+                        "LEFT JOIN profile_versions pv ON pv.id = s.profile_version_id "
+                        "LEFT JOIN profiles pr ON pr.id = pv.profile_id "
                         "ORDER BY s.created_at DESC LIMIT ?", (limit,))
     out = []
     for r in rows:
@@ -370,12 +393,14 @@ def set_check(conn, session_id: int, total: int, wrong: list[str], at: float) ->
 
 
 # -- scores (Milestone 4) ----------------------------------------------------------------
-def save_score(conn, session_id: int, version: int, detector_version: int, m: dict) -> None:
+def save_score(conn, session_id: int, version: int, detector_version: int, m: dict,
+               profile_version_id: int | None = None) -> None:
     with conn:
         conn.execute("INSERT OR REPLACE INTO scores (session_id, version, detector_version, created_at, score, "
-                     "in_view, on_in_view, refind_ms, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     "in_view, on_in_view, refind_ms, details, profile_version_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                      (session_id, version, detector_version, time.time(), m.get("score"), m.get("in_view"),
-                      m.get("on_in_view"), (m.get("refinds") or {}).get("first_on_ms"), json.dumps(m)))
+                      m.get("on_in_view"), (m.get("refinds") or {}).get("first_on_ms"), json.dumps(m),
+                      profile_version_id))
 
 
 def get_score(conn, session_id: int) -> dict | None:
@@ -388,8 +413,18 @@ def get_score(conn, session_id: int) -> dict | None:
 
 
 def scores_to_make(conn, version: int) -> list[int]:
-    """Analysed sessions with no score, or one from an older metrics version or analysis."""
+    """Analysed sessions with no score, or one from an older metrics version, analysis, or
+    other settings (some metrics use the profile, like the Tweak Zone)."""
     return [r[0] for r in conn.execute(
-        "SELECT a.session_id FROM analyses a LEFT JOIN scores sc ON sc.session_id = a.session_id "
-        "WHERE sc.session_id IS NULL OR sc.version != ? OR sc.detector_version != a.version", (version,))]
+        "SELECT a.session_id FROM analyses a JOIN sessions s ON s.id = a.session_id "
+        "LEFT JOIN scores sc ON sc.session_id = a.session_id "
+        "WHERE sc.session_id IS NULL OR sc.version != ? OR sc.detector_version != a.version "
+        "OR sc.profile_version_id IS NOT s.profile_version_id", (version,))]
+
+
+def set_session_meta(conn, session_id: int, map_name: str, game_version: str, profile_version_id: int | None) -> bool:
+    with conn:
+        cur = conn.execute("UPDATE sessions SET map = ?, game_version = ?, profile_version_id = ? WHERE id = ?",
+                           (map_name, game_version, profile_version_id, session_id))
+        return cur.rowcount == 1
 

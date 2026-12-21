@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, analyse, db, sessions
+from . import __version__, analyse, db, profiles, sessions
 from . import capture as capture_pkg
 from .analysis import deadzone as dz
 from .capture import frames as frames_mod
@@ -141,6 +141,7 @@ class App:
         devs = db.list_devices(c)
         for d in devs:
             d["rates"] = db.rate_history(c, d["id"], limit=20)
+            d["drift"] = db.deadzone_history(c, d["id"], limit=20)      # Milestone 5: history per pad
         return {"devices": devs}
 
     def deadzone_history(self, q) -> dict:
@@ -305,12 +306,104 @@ class App:
         length = body.get("length_s", last.get("planned_s") or self.cfg.raw["session"]["length_s"])
         if isinstance(length, bool) or not isinstance(length, (int, float)) or not 10 <= length <= 3600:
             raise HTTPError(400, "The length must be between 10 and 3600 seconds.")
-        return {"map": text("map"), "game_version": text("game_version", 40), "length_s": float(length)}
+        # The profile: the one picked on the page, else the current one; null = none. The
+        # session keeps that profile's latest version at the start.
+        pid = body.get("profile_id", profiles.get_current(self.conn()))
+        if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or profiles.get(self.conn(), pid) is None):
+            raise HTTPError(400, "No such profile.")
+        return {"map": text("map"), "game_version": text("game_version", 40), "length_s": float(length),
+                "profile_version_id": profiles.latest_version_id(self.conn(), pid)}
 
     def session_inputs(self) -> dict:
         last = db.last_session_inputs(self.conn())
         return {"map": last.get("map") or "", "game_version": last.get("game_version") or "",
-                "length_s": last.get("planned_s") or self.cfg.raw["session"]["length_s"]}
+                "length_s": last.get("planned_s") or self.cfg.raw["session"]["length_s"],
+                "profile_id": profiles.get_current(self.conn())}
+
+    # -- profiles (Milestone 5) --------------------------------------------------------
+    def profiles_list(self, q) -> dict:
+        return {"profiles": profiles.list_all(self.conn()), "fields": profiles.FIELDS,
+                "current": profiles.get_current(self.conn())}
+
+    def profile_write(self, profile_id: int | None, body: dict) -> dict:
+        try:
+            if profile_id is None:
+                p = profiles.create(self.conn(), body.get("name"), body.get("settings") or {}, body.get("note") or "")
+            else:
+                if profiles.get(self.conn(), profile_id) is None:
+                    raise HTTPError(404, "No such profile.")
+                p = profiles.edit(self.conn(), profile_id, body.get("name"), body.get("settings"), body.get("note") or "")
+        except profiles.ProfileError as e:
+            raise HTTPError(400, str(e)) from None
+        return {"ok": True, "profile": p}
+
+    def profile_current(self, profile_id: int) -> dict:
+        try:
+            profiles.set_current(self.conn(), profile_id)
+        except profiles.ProfileError as e:
+            raise HTTPError(404, str(e)) from None
+        return {"ok": True}
+
+    def session_meta(self, session_id: int, body: dict) -> dict:
+        """Change a session's map, game version or profile version afterwards (the scores that
+        use the profile are made again)."""
+        s = db.get_session(self.conn(), session_id)
+        if s is None:
+            raise HTTPError(404, "No such session.")
+        def text(key, limit):
+            v = body.get(key, s.get(key) or "")
+            if not isinstance(v, str):
+                raise HTTPError(400, f"{key} must be text.")
+            return v.strip()[:limit]
+        pv = body.get("profile_version_id", s.get("profile_version_id"))
+        if pv is not None and (isinstance(pv, bool) or not isinstance(pv, int) or profiles.version(self.conn(), pv) is None):
+            raise HTTPError(400, "No such profile version.")
+        db.set_session_meta(self.conn(), session_id, text("map", 80), text("game_version", 40), pv)
+        if self.analysis_available()[0]:
+            analyse.score_outdated(self.conn())
+        return {"ok": True}
+
+    # -- home and maps (Milestone 5) -----------------------------------------------------
+    def home(self, q) -> dict:
+        if self.analysis_available()[0]:
+            analyse.score_outdated(self.conn())
+        rows = db.list_sessions(self.conn(), limit=1000)
+        cur = profiles.get_current(self.conn())
+        trend = [{k: r.get(k) for k in ("id", "created_at", "score", "on_in_view", "refind_ms", "map", "game_version",
+                                         "profile", "profile_version", "device")}
+                 for r in reversed(rows) if r.get("score") is not None]
+        return {"recent": rows[:8], "trend": trend, "sessions": len(rows),
+                "current_profile": profiles.get(self.conn(), cur) if cur else None,
+                "latest": next((r for r in rows if r.get("score") is not None), None)}
+
+    def maps(self, q) -> dict:
+        """Calibration: how the target detection did, per map."""
+        groups: dict[str, dict] = {}
+        for r in db.list_sessions(self.conn(), limit=1000):
+            g = groups.setdefault(r.get("map") or "", {"map": r.get("map") or "", "sessions": [], "found": [],
+                                                       "checked": 0, "check_total": 0, "check_wrong": 0})
+            g["sessions"].append({k: r.get(k) for k in ("id", "created_at", "seen_pct", "filled_pct", "checked_at",
+                                                         "check_total", "check_wrong", "score", "recording")})
+            if r.get("seen_pct") is not None:
+                g["found"].append(r["seen_pct"] + (r.get("filled_pct") or 0))
+            if r.get("checked_at") is not None:
+                g["checked"] += 1
+                g["check_total"] += r.get("check_total") or 0
+                g["check_wrong"] += r.get("check_wrong") or 0
+        out = []
+        for g in groups.values():
+            heights = []
+            for sess in g["sessions"]:
+                a = db.get_analysis(self.conn(), sess["id"])
+                h = (a or {}).get("details", {}).get("target_height_px") if a else None
+                if h:
+                    heights.append(h["median"])
+            g["found_avg"] = round(sum(g["found"]) / len(g["found"]), 1) if g["found"] else None
+            g["target_px"] = round(sorted(heights)[len(heights) // 2]) if heights else None
+            g.pop("found")
+            out.append(g)
+        out.sort(key=lambda g: -max(s["created_at"] for s in g["sessions"]))
+        return {"maps": out}
 
     def stop_session(self, reason: str = "dashboard") -> dict:
         """End the running session early and keep it (cancel_job throws it away)."""
@@ -471,7 +564,8 @@ class App:
                "length_s": round((t_end - t_start) / 1e9, 2), "status": status, "stopped_by": stopped_by,
                "crop_px": crop, "frames": cs["frames"], "capture_fps": cs["fps"], "missed_frames": cs["missed"],
                "big_gaps": cs["big_gap_count"], "max_gap_ms": cs["gap_ms"]["max"],
-               "reports": cc["reports"], "report_hz": cc["report_hz"]}
+               "reports": cc["reports"], "report_hz": cc["report_hz"],
+               "profile_version_id": p.get("profile_version_id")}
         sid = db.save_session(self.conn(), row, details, t_start, sessions.pack_samples(samples),
                               frames_mod.pack(records))
         if idx_path.exists():
@@ -510,6 +604,7 @@ class App:
             analyse.score_outdated(self.conn())
         sc = db.get_score(self.conn(), s["id"])
         s["score"] = sc["details"] if sc else None
+        s["profile"] = profiles.version(self.conn(), s["profile_version_id"]) if s.get("profile_version_id") else None
         return {"session": s}
 
     def _analysis_view(self, s: dict, records, t0: int) -> dict | None:
@@ -589,7 +684,8 @@ def _live_frame(latest) -> dict | None:
 
 def make_handler(app: App):
     gets = {"status": app.status, "devices": app.devices, "deadzone": app.deadzone_history, "job": app.job_state,
-            "sessions": app.sessions_list, "session": app.session_detail}
+            "sessions": app.sessions_list, "session": app.session_detail, "profiles": app.profiles_list,
+            "home": app.home, "maps": app.maps}
     allowed = {"localhost", "127.0.0.1", "::1"}
 
     class Handler(BaseHTTPRequestHandler):
@@ -690,6 +786,20 @@ def make_handler(app: App):
                     return self._json(app.start_job(parts[2], body))
                 if parts == ["api", "session", "stop"]:
                     return self._json(app.stop_session("dashboard"))
+                if parts == ["api", "profiles"]:
+                    return self._json(app.profile_write(None, body))
+                if len(parts) in (3, 4) and parts[:2] == ["api", "profile"]:
+                    if not parts[2].isdigit():
+                        raise HTTPError(400, "Bad profile id.")
+                    if len(parts) == 3:
+                        return self._json(app.profile_write(int(parts[2]), body))
+                    if parts[3] == "current":
+                        return self._json(app.profile_current(int(parts[2])))
+                    raise HTTPError(404, "not found")
+                if len(parts) == 4 and parts[:2] == ["api", "session"] and parts[3] == "meta":
+                    if not parts[2].isdigit():
+                        raise HTTPError(400, "Bad session id.")
+                    return self._json(app.session_meta(int(parts[2]), body))
                 if len(parts) == 4 and parts[:2] == ["api", "session"] and parts[3] in ("delete", "delete-recording", "check"):
                     if not parts[2].isdigit():
                         raise HTTPError(400, "Bad session id.")

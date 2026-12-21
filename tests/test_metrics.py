@@ -161,6 +161,41 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(r["score"], 100.0)
         self.assertEqual(r["crossings_per_min"], 0.0)
 
+    def test_jitter_smooth_versus_shaky(self):
+        smooth = [C + 0.5 * W * np.sin(k / 60) for k in range(600)]           # slow drift around the target
+        shaky = [C + (0.3 * W if k % 2 else -0.3 * W) for k in range(600)]    # fast left-right wobble
+        js, jk = self.run_(*track(smooth))["jitter_pct"], self.run_(*track(shaky))["jitter_pct"]
+        self.assertLess(js, 2)
+        self.assertAlmostEqual(jk, 30, delta=3)        # +-0.3 widths around a 0 average
+
+    def test_average_and_worst_miss(self):
+        cs = [C] * 90 + [C + 4 * W] * 10                 # 10% of the time 4 widths off
+        r = self.run_(*track(cs))
+        self.assertAlmostEqual(r["miss_mean"], 0.4, delta=0.03)
+        self.assertAlmostEqual(r["miss_p95"], 4.0, delta=0.05)
+
+    def test_undershoot_stall_then_nudge(self):
+        approach = list(np.linspace(C + 3 * W, C + 1.2 * W, 15)) + [C + 1.2 * W] * 12 + list(np.linspace(C + 1.2 * W, C, 10))
+        one = self.run_(*track([None] * 20 + approach + [C] * 60))["refinds"]["list"][0]
+        self.assertTrue(one["undershoot"])
+        straight = list(np.linspace(C + 3 * W, C, 30))
+        one = self.run_(*track([None] * 20 + straight + [C] * 60))["refinds"]["list"][0]
+        self.assertFalse(one["undershoot"])
+
+    def test_settings_use_tweak_zone_and_deadzone(self):
+        n = 300
+        s = samples(n)
+        tilt = np.zeros(len(s))
+        q = len(s) // 4
+        tilt[:q], tilt[q:2 * q], tilt[2 * q:3 * q], tilt[3 * q:] = 0.0, 0.10, 0.18, 0.60   # rest, 10%, 18%, 60%
+        s[:, 7] = np.round(tilt * 32767)
+        b, f, t = track([C] * n)
+        r = self.M.compute(b, f, t, s, CROP, t[0], t[-1] + DT, settings={"tweak_zone": 21, "deadzone_right": 12})
+        u = r["settings"]
+        self.assertAlmostEqual(u["in_tweak_zone_pct"], 66.7, delta=2)     # 10% and 18% of the moving time
+        self.assertAlmostEqual(u["under_deadzone_pct"], 33.3, delta=2)    # only the 10%
+        self.assertIsNone(self.run_(b, f, t)["settings"])                 # no profile, no numbers
+
     def test_empty(self):
         r = self.M.compute(np.zeros((0, 4)), np.zeros(0), [], np.zeros((0, 9)), CROP)
         self.assertIsNone(r["score"])
