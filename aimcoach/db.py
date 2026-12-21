@@ -97,6 +97,19 @@ MIGRATIONS: list[str] = [
         targets BLOB NOT NULL              -- per frame: box + flag, packed (see analysis/targets.py TRACK)
     );
     """,
+    # 5: Milestone 4 - the session's aim metrics and score (re-made when the definitions change)
+    """
+    CREATE TABLE scores (
+        session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,          -- metrics version (aimcoach/analysis/metrics.py VERSION)
+        detector_version INTEGER NOT NULL, -- the analysis it was made from
+        created_at REAL NOT NULL,
+        score REAL,                        -- time on target, % of the whole session
+        in_view REAL, on_in_view REAL,     -- % of the session with a target in view; on target while in view
+        refind_ms REAL,                    -- median time to first touch a target that came into view
+        details TEXT                       -- JSON: every metric (analysis/metrics.py)
+    );
+    """,
 ]
 
 
@@ -262,8 +275,10 @@ def _session_row(r) -> dict:
 
 def list_sessions(conn, limit: int = 200) -> list[dict]:
     rows = conn.execute("SELECT s.*, COALESCE(d.label, d.name) AS device, a.seen_pct, a.filled_pct, "
-                        "a.check_total, a.check_wrong, a.checked_at, a.version AS analysis_version FROM sessions s "
+                        "a.check_total, a.check_wrong, a.checked_at, a.version AS analysis_version, "
+                        "sc.score, sc.on_in_view, sc.refind_ms FROM sessions s "
                         "LEFT JOIN devices d ON d.id = s.device_id LEFT JOIN analyses a ON a.session_id = s.id "
+                        "LEFT JOIN scores sc ON sc.session_id = s.id "
                         "ORDER BY s.created_at DESC LIMIT ?", (limit,))
     out = []
     for r in rows:
@@ -308,6 +323,7 @@ def delete_session(conn, session_id: int) -> str | None:
         r = conn.execute("SELECT folder FROM sessions WHERE id = ?", (session_id,)).fetchone()
         if r is None:
             return None
+        conn.execute("DELETE FROM scores WHERE session_id = ?", (session_id,))
         conn.execute("DELETE FROM analyses WHERE session_id = ?", (session_id,))
         conn.execute("DELETE FROM session_data WHERE session_id = ?", (session_id,))
         conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
@@ -351,4 +367,29 @@ def set_check(conn, session_id: int, total: int, wrong: list[str], at: float) ->
         conn.execute("UPDATE analyses SET check_total = ?, check_wrong = ?, checked_at = ?, details = ? "
                      "WHERE session_id = ?", (total, len(wrong), at, json.dumps(details), session_id))
         return True
+
+
+# -- scores (Milestone 4) ----------------------------------------------------------------
+def save_score(conn, session_id: int, version: int, detector_version: int, m: dict) -> None:
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO scores (session_id, version, detector_version, created_at, score, "
+                     "in_view, on_in_view, refind_ms, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (session_id, version, detector_version, time.time(), m.get("score"), m.get("in_view"),
+                      m.get("on_in_view"), (m.get("refinds") or {}).get("first_on_ms"), json.dumps(m)))
+
+
+def get_score(conn, session_id: int) -> dict | None:
+    r = conn.execute("SELECT * FROM scores WHERE session_id = ?", (session_id,)).fetchone()
+    if r is None:
+        return None
+    item = dict(r)
+    item["details"] = json.loads(item.get("details") or "{}")
+    return item
+
+
+def scores_to_make(conn, version: int) -> list[int]:
+    """Analysed sessions with no score, or one from an older metrics version or analysis."""
+    return [r[0] for r in conn.execute(
+        "SELECT a.session_id FROM analyses a LEFT JOIN scores sc ON sc.session_id = a.session_id "
+        "WHERE sc.session_id IS NULL OR sc.version != ? OR sc.detector_version != a.version", (version,))]
 

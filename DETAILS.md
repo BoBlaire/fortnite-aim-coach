@@ -4,10 +4,11 @@ A passive coach for controller aim in Fortnite Creative aim maps. It reads your
 controller and a small crop of your screen while you play, then scores your aim
 afterwards and suggests settings changes.
 
-**Status: Milestone 3 of 6.** Built: the controller logger, live stick view,
+**Status: Milestone 4 of 6.** Built: the controller logger, live stick view,
 report-rate and deadzone tests (Milestone 1); recorded sessions, with the
 controller and the screen crop on one clock (Milestone 2); finding the target in
-every frame, with a check you do by eye (Milestone 3). Not yet built: scoring
+every frame, with a check you do by eye (Milestone 3); aim metrics and a
+session score (Milestone 4). Not yet built: the full dashboard with trends,
 and suggestions.
 
 ## What it never does
@@ -296,6 +297,57 @@ On the owner's aim map it doesn't, because the dummies walk (about 230–720 px/
 on screen while the stick rests). So there it says so, and doesn't draw a
 wrong curve.
 
+### Your aim (Milestone 4)
+
+Every analysed session gets a score and the metrics behind it, on its page
+("Your aim") and in the sessions list. They're made from the saved target
+positions and the controller reports, not the raw frames. So when these
+definitions improve, every session is scored again, even after its raw frames
+are gone.
+
+The owner's aim map is a **tracking drill**: the dummies walk and can't be
+killed, and you aim in and fire almost all the time. So the score is about
+staying on a moving target. The flick metrics from REVIEW.md's borrow list
+(B1–B4) are used for re-finding a target after losing it.
+
+"On target" means the crosshair (the middle of the recorded square) is inside
+the target's box. The box is the detector's, which follows the body's tall core.
+That makes it a fair yardstick between sessions on the same map and settings,
+not an exact hitbox.
+
+**Time weighting:** times are weighted by how long each frame was on screen,
+up to 50 ms per frame, so a stall or a pause doesn't count for more than it
+showed.
+
+**The score and the tracking metrics:**
+
+| Metric | What it is |
+|---|---|
+| **Score** | Time on target, as a share of the whole session. Losing the target (it leaves the 480 px square) counts against it too. |
+| While in view | Time on target while a target is in view. Split into aimed-in and hip-fire (left trigger past 25%), and into the session's first and second half. |
+| Typical miss | How far the target's centre is from the crosshair horizontally, in the target's own widths (median while in view). The lean is the signed median: whether the crosshair sits left or right of the target. |
+| Where on the body | 0 = top of the box, 1 = its feet, while the crosshair is horizontally on the target. |
+| Passing through | Going from more than half a width on one side to more than half a width on the other within 250 ms, per minute in view (at most once per 100 ms). |
+
+**Re-finds** (a target comes into view with the crosshair off it):
+
+| Metric | What it is |
+|---|---|
+| First touch | Time until the crosshair is first on it, within 1.5 s. |
+| Settled | On it and staying on for 150 ms. This is the settle rule of Fradet, Lee & Dounskaia 2008 (B1) without its "under 5% of peak speed" part, which doesn't fit targets that keep moving. |
+| Overshoot | After the first touch, it went more than half a width to the other side before settling (B4). |
+| Corrections | Turns in the error's direction of travel before settling, above a noise floor (B2, Meyer et al. 1988). |
+| Path | The error's travelled path divided by the straight distance; 1× means straight (B4, path efficiency). |
+| Throughput | B3: We = 4.133 × the SD of where re-finds settled, IDe = log2(D/We + 1), TP = IDe/MT (ISO 9241-9; Ramcharitar & Teather 2017). Only with 10 or more settled re-finds, and labelled approximate: aim-map re-finds don't come in fixed distances and sizes. Thumbstick studies report about 1.5–2.4 bits/s. |
+
+**Right stick:** the median tilt while a target is in view, the share of that
+time at full tilt (95% or more; a lot of it hints the look speed is too low),
+and left/right reversals per second (beyond 15% tilt).
+
+**Clean-up first:** before anything is measured, a box that jumps away for 1–3
+frames and comes back (the muzzle flash at the left edge) is replaced (detector
+v3). Otherwise every such frame would look like a flick.
+
 ## Capture test (before Milestone 2)
 
 `tools/capture_spike.py` checks whether the screen can be read fast enough for
@@ -370,6 +422,7 @@ aimcoach/
     rates.py            report-rate maths
     targets.py          target detection in one frame, and the clean-up over a session
     turn.py             turn-rate calibration (needs still targets)
+    metrics.py          Milestone 4: the aim metrics and the session score
   web/                  dashboard (HTML, CSS, JS, vendored uPlot)
 tests/                  unit tests
 tools/capture_spike.py  capture test before Milestone 2 (uses .venv; not app code)
@@ -384,6 +437,6 @@ data/                   database, logs and sessions/ (created on first run, not
 1. ✅ Controller logger + deadzone test
 2. ✅ Screen capture (DXGI) + timestamp sync
 3. ✅ Target calibration + detection
-4. Metrics + scoring (unit-tested with synthetic flicks)
+4. ✅ Metrics + scoring (unit-tested with synthetic flicks)
 5. Full dashboard: sessions, profiles, runs
 6. Suggestions + A/B testing

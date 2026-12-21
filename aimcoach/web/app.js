@@ -562,7 +562,7 @@ async function viewSessions(root, arg) {
   root.innerHTML = `<div class="page">
     <section class="panel"><div id="ses-run"></div></section>
     <section class="panel"><div class="panel-head"><h2>Recorded sessions</h2>
-      <span class="hint">Raw frames of the newest ${data.keep_recordings} stay on disk until analysis exists (Milestone 3); stills and timings stay for all.</span></div>
+      <span class="hint">Raw frames of the newest ${data.keep_recordings} stay on disk until you check their analysis; scores, stills and timings stay for all.</span></div>
       <div id="ses-list"></div></section></div>`;
   const page = root.firstElementChild;
   const inp = data.inputs;
@@ -621,10 +621,11 @@ async function viewSessions(root, arg) {
   const list = () => {
     const rows = data.sessions;
     $("#ses-list", page).innerHTML = rows.length ? `<table class="plain"><tr><th>When</th><th>Map</th><th class="n">Length</th>
-      <th class="n">Frames/s</th><th class="n">Missed</th><th class="n">Gaps &gt; 25 ms</th><th class="n">Reports/s</th><th>Targets</th><th>Status</th></tr>
+      <th class="n">Frames/s</th><th class="n">Missed</th><th class="n">Gaps &gt; 25 ms</th><th class="n">Reports/s</th><th class="n">Score</th><th>Targets</th><th>Status</th></tr>
       ${rows.map(r => `<tr class="click" data-s="${r.id}"><td>${fmt.dt(r.created_at)}</td><td>${esc(r.map || "–")}${r.game_version ? ` <span class="small muted">· ${esc(r.game_version)}</span>` : ""}</td>
         <td class="n">${mmss(r.length_s)}</td><td class="n">${r.capture_fps == null ? "–" : r.capture_fps.toFixed(1)}</td><td class="n">${r.missed_frames ?? "–"}</td>
         <td class="n">${r.big_gaps ?? "–"}</td><td class="n">${fmt.hz(r.report_hz)}</td>
+        <td class="n"><b>${r.score == null ? "–" : Math.round(r.score) + "%"}</b></td>
         <td>${targetsCell(r)}</td>
         <td><span class="chip ${r.status}">${STATUS_TEXT[r.status] || esc(r.status)}</span>${r.recording ? "" : ` <span class="small muted">stills only</span>`}</td></tr>`).join("")}</table>`
       : `<div class="chart-empty" style="height:110px">No sessions yet.</div>`;
@@ -669,6 +670,7 @@ async function viewSession(root, id) {
         ${callout("info", `Screen and controller share one clock (${esc(d.clock || "QueryPerformanceCounter")}): frames reached the recorder ${cap.age_ms && cap.age_ms.median != null ? `about ${cap.age_ms.median} ms` : "–"} after Windows showed them${cap.cpu_pct != null ? `; the recorder used ${cap.cpu_pct}% of one CPU core` : ""}. ${esc(d.device || "")}${s.game_version ? ` · game ${esc(s.game_version)}` : ""}`)}
       </div>
     </section>
+    ${s.score ? `<section class="panel" id="se-aimpanel"></section>` : ""}
     <section class="panel"><div class="panel-head"><h2>Timeline</h2><span class="hint">Both on the shared clock. Gaps above ${cap.big_gap_ms || 25} ms are the ones counted above.</span></div>
       <div class="legend" style="margin-bottom:6px"><span><span class="key-line" style="background:var(--warn)"></span>Longest gap between frames (ms)</span></div>
       <div class="chart" id="se-gap"></div>
@@ -705,6 +707,7 @@ async function viewSession(root, id) {
     catch (e) { toast(esc(e.message), 7000); }
   };
   targetsPanel($("#se-targets", page), s, act);
+  if (s.score) aimPanel($("#se-aimpanel", page), s.score);
   const dr = $("#se-delrec", page);
   if (dr) dr.onclick = () => { if (confirm("Delete this session's raw frames? The stills and timings stay.")) act(`session/${s.id}/delete-recording`, () => route(true)); };
   $("#se-del", page).onclick = () => { if (confirm("Delete this session completely? This can't be undone.")) act(`session/${s.id}/delete`, () => { location.hash = "#/sessions"; }); };
@@ -720,6 +723,41 @@ async function viewSession(root, id) {
     else box.insertAdjacentHTML("beforeend", `<div class="callouts">${callout(j.phase === "error" ? "crit" : "info", esc(j.message))}</div>`);
   };
   return { mounted() { if (S.job) onJob(S.job); }, onJob };
+}
+
+// Milestone 4: the session's score and aim metrics, each with what it means.
+function aimPanel(box, m) {
+  const r = m.refinds || {}, st = m.stick || {}, tp = r.throughput;
+  const num = (v, unit = "", d = 0) => v == null ? "–" : `${(+v).toFixed(d)}${unit}`;
+  const height = h => h == null ? "–" : h < 0.15 ? "head" : h < 0.35 ? "chest" : h < 0.6 ? "belt" : "legs";
+  const bias = b => b == null || Math.abs(b) < 0.1 ? "no lean to either side" : b > 0 ? `leans left of the target (${b.toFixed(2)})` : `leans right of the target (${(-b).toFixed(2)})`;
+  const row = (label, value, note) => `<tr><td>${label}</td><td class="n"><b>${value}</b></td><td class="small muted">${note}</td></tr>`;
+  box.innerHTML = `<div class="panel-head"><h2>Your aim</h2><span class="hint">Metrics v${m.version} · from the target positions and the controller</span></div>
+    <div class="hero four">
+      <div class="stat"><div class="stat-label">Score</div><div class="stat-value">${num(m.score, "", 1)}<span class="stat-unit">% on target</span></div>
+        <div class="stat-foot">time the crosshair was on a target, over the whole session</div></div>
+      <div class="stat"><div class="stat-label">While a target was in view</div><div class="stat-value">${num(m.on_in_view, "", 1)}<span class="stat-unit">%</span></div>
+        <div class="stat-foot">a target was in view ${num(m.in_view, "%", 1)} of the session</div></div>
+      <div class="stat"><div class="stat-label">Re-finding a target</div><div class="stat-value">${num(r.first_on_ms)}<span class="stat-unit">ms</span></div>
+        <div class="stat-foot">to first touch (median of ${r.touched ?? 0}) · settled in ${num(r.settle_ms, " ms")}</div></div>
+      <div class="stat"><div class="stat-label">Typical miss</div><div class="stat-value">${num(m.miss_widths, "", 2)}<span class="stat-unit">widths</span></div>
+        <div class="stat-foot">from the target's centre, in its own widths · ${bias(m.bias)}</div></div>
+    </div>
+    <table class="plain">
+      ${row("Aimed in", `${num(m.aimed && m.aimed.on_in_view, "%", 1)}`, `on target while in view, over ${num(m.aimed && m.aimed.seconds, " s", 0)} aimed in (${num(m.aimed_share, "%", 0)} of the session)`)}
+      ${m.hip && m.hip.seconds >= 3 ? row("Hip-fire", num(m.hip.on_in_view, "%", 1), `on target while in view, over ${num(m.hip.seconds, " s", 0)}`) : ""}
+      ${row("First half / second half", `${num(m.halves && m.halves[0], "%")} / ${num(m.halves && m.halves[1], "%")}`, "on target in each half: a big drop can mean tiring or a break in play")}
+      ${row("Where on the body", `${height(m.aim_height)} (${num(m.aim_height, "", 2)})`, `0 = top of the target, 1 = its feet, while the crosshair is on it horizontally${m.above_head ? ` · above the head ${num(m.above_head, "%", 1)} of that time` : ""}`)}
+      ${row("Passing through the target", `${num(m.crossings_per_min, "", 0)} / min`, "from one side to the other within 250 ms: overshooting a moving target")}
+      ${row("Re-finds", `${r.count ?? 0}`, `targets that came into view off the crosshair; ${r.touched ?? 0} touched within 1.5 s, ${r.settled ?? 0} settled (on for 150 ms)`)}
+      ${row("Overshoot on re-finds", num(r.overshoot_pct, "%", 0), "passed to the other side after the first touch, before settling")}
+      ${row("Corrections per re-find", num(r.corrections, "", 1), "turns in the error's direction before settling (median)")}
+      ${row("Path", num(r.path, "×", 2), "how far the error travelled compared with the straight distance (1× = straight)")}
+      ${row("Throughput", tp ? `≈ ${tp.bits_per_s} bits/s` : "–", tp ? `approximate, from ${tp.n} settled re-finds; thumbstick studies report about 1.5–2.4` : "needs 10 or more settled re-finds")}
+      ${row("Right stick", `${num(st.tilt_in_view, "%")} tilt`, `median while a target was in view · full tilt ${num(st.full_tilt_pct, "%", 1)} of that time · ${num(st.reversals_per_s, "", 2)} left/right reversals a second`)}
+    </table>
+    <p class="small muted" style="margin-top:10px">On target means the crosshair (the middle of the recorded square) is inside the target's box. The box is the detector's,
+      so the numbers compare sessions on the same map and settings; they aren't an exact hitbox. Definitions and sources: DETAILS.md, "Your aim".</p>`;
 }
 
 // The list's "Targets" cell: how much of the session had the target placed, and the check.

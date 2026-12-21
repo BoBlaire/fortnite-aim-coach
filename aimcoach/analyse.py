@@ -147,7 +147,43 @@ def run(conn, cfg, session_id: int, progress=lambda pct: None, cancelled=lambda:
     db.save_analysis(conn, session_id, row, details, targets.pack_track(b, flag))
     log.info("session %s analysed: %s frames, %.1f%% seen, %.1f%% filled, %.1f s",
              session_id, n, row["seen_pct"], row["filled_pct"], seconds)
-    return {**row, "session_id": session_id, "turn_ok": turn_result["ok"]}
+    m = score(conn, session_id)
+    return {**row, "session_id": session_id, "turn_ok": turn_result["ok"], "score": m.get("score")}
+
+
+def score(conn, session_id: int) -> dict:
+    """Milestone 4: the aim metrics from the saved target track and controller reports (no raw
+    frames needed), saved to the scores table. Returns the metrics."""
+    import numpy as np
+
+    from .analysis import metrics, targets
+
+    a = db.get_analysis(conn, session_id, with_targets=True)
+    s = db.get_session(conn, session_id, with_data=True)
+    if a is None or s is None:
+        raise AnalysisError("This session hasn't been analysed.")
+    data = s.get("data") or {}
+    b, flag = targets.unpack_track(a["targets"])
+    times = np.array([r[0] for r in fr.unpack(data.get("frames") or b"")][:len(flag)], np.int64)
+    samples = np.array(sessions.unpack_samples(data.get("samples") or b""), np.int64).reshape(-1, 9)
+    t0 = data.get("t_start_ns")
+    t_end = t0 + int(s["length_s"] * 1e9) if t0 is not None else None
+    m = metrics.compute(b[:len(times)], flag[:len(times)], times, samples, int(s["crop_px"]), t0, t_end)
+    db.save_score(conn, session_id, metrics.VERSION, a["version"], m)
+    return m
+
+
+def score_outdated(conn) -> list[int]:
+    """Score every analysed session whose score is missing or from older definitions."""
+    from .analysis import metrics
+    done = []
+    for sid in db.scores_to_make(conn, metrics.VERSION):
+        try:
+            score(conn, sid)
+            done.append(sid)
+        except Exception:  # noqa: BLE001 - one bad session doesn't stop the rest
+            log.exception("scoring session %s failed", sid)
+    return done
 
 
 def save_check(conn, cfg, session_id: int, wrong: list, delete_video: bool) -> dict:

@@ -20,8 +20,10 @@ One frame:
      dark floor edge also comes in from the left, and dummies stand next to it).
 
 A whole recording (clean_track): boxes much smaller than the session's usual target (for
-the same aim state: aiming in zooms the camera) are dropped (the respawn ring, the hit marker), short misses between two matching boxes are
-filled in, and a box stretched upward by a damage number is cut back to the usual height.
+the same aim state: aiming in zooms the camera) are dropped (the respawn ring, the hit marker), a box that jumps away for 1-3 frames and comes
+back (the muzzle flash at the left edge) is replaced, short misses between two matching
+boxes are filled in, and a box stretched upward by a damage number is cut back to the usual
+height.
 
 The source of these steps is the Gate 2 prototype (tools/detect_spike.py); every rule was
 checked against frames from the owner's session by eye (REVIEW.md, Milestone 3).
@@ -33,7 +35,7 @@ import numpy as np
 
 from ..analyse import TRACK    # x0, y0, x1, y1 (px in the crop), flag
 
-VERSION = 2             # raise when the detector changes, so old analyses can be told apart
+VERSION = 3             # raise when the detector changes, so old analyses can be told apart
 
 DEFAULTS = {
     "cell": 4,          # px per grid cell
@@ -241,6 +243,7 @@ def clean_track(boxes: list, times_ns, fill_ms: float = 50.0, min_share: float =
         if sel.any():
             usual = float(np.median(height[sel]))
             flag[sel & (height < min_share * usual)] = 0
+    despike(b, flag)
     seen = np.nonzero(flag == SEEN)[0]
     if len(seen) == 0:
         return b, flag
@@ -265,6 +268,34 @@ def clean_track(boxes: list, times_ns, fill_ms: float = 50.0, min_share: float =
             b[k] = np.round(b[a] + w * (b[c] - b[a]))
             flag[k] = FILLED
     return b, flag
+
+
+def despike(b: np.ndarray, flag: np.ndarray, max_len: int = 3) -> int:
+    """In place: a box that jumps far away (more than 0.8 of the target's height) for 1 to
+    max_len frames and then comes back (within half a height) is a mistake, usually the
+    muzzle flash; those frames are replaced by the line between the frames around them and
+    flagged FILLED. A jump that stays is a real move and is kept. Returns frames replaced."""
+    n = len(flag)
+    cx = (b[:, 0] + b[:, 2]) / 2.0
+    h = (b[:, 3] - b[:, 1] + 1).astype(float)
+    fixed = 0
+    i = 1
+    while i < n - 1:
+        if flag[i] and flag[i - 1] and abs(cx[i] - cx[i - 1]) > 0.8 * h[i - 1]:
+            ref = cx[i - 1]
+            back = next((j for j in range(i + 1, min(n, i + max_len + 1))
+                         if flag[j] and abs(cx[j] - ref) <= 0.5 * h[i - 1]), None)
+            if back is not None:
+                for k in range(i, back):
+                    w = (k - i + 1) / (back - i + 1)
+                    b[k] = np.round(b[i - 1] + w * (b[back] - b[i - 1]))
+                    flag[k] = FILLED
+                    cx[k] = (b[k, 0] + b[k, 2]) / 2.0
+                fixed += back - i
+                i = back
+                continue
+        i += 1
+    return fixed
 
 
 def pack_track(b: np.ndarray, flag: np.ndarray) -> bytes:

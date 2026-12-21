@@ -172,6 +172,19 @@ class TrackTests(unittest.TestCase):
         _, flag = self.T.clean_track(boxes, self.t[:21])
         self.assertEqual(int(flag[20]), 0)
 
+    def test_one_to_three_frame_jumps_are_replaced(self):
+        # the muzzle flash at the left gets a box for a frame or two, then it's back on the dummy
+        good, flash = (200, 100, 240, 300), (10, 120, 50, 310)
+        for k in (1, 2, 3):
+            boxes = [good] * 10 + [flash] * k + [good] * 10
+            b, flag = self.T.clean_track(boxes, [i * 7_000_000 for i in range(20 + k)])
+            self.assertEqual(flag[10:10 + k].tolist(), [self.T.FILLED] * k, k)
+            self.assertEqual(b[10].tolist(), list(good))
+        # a real move to a new place (it stays there) is kept
+        boxes = [good] * 10 + [flash] * 10
+        _, flag = self.T.clean_track(boxes, [i * 7_000_000 for i in range(20)])
+        self.assertEqual(flag[10:].tolist(), [self.T.SEEN] * 10)
+
     def test_size_check_per_aim_state(self):
         aimed_box, hip_box = (100, 100, 140, 300), (200, 200, 220, 290)      # hip-fire: zoomed out
         boxes = [aimed_box] * 20 + [hip_box] * 8
@@ -351,6 +364,28 @@ class AnalyseRunTests(unittest.TestCase):
         with self.assertRaises(self.analyse.AnalysisError):
             self.analyse.save_check(self.conn, self.cfg, self.sid, ["999999.png"], delete_video=True)
 
+    def test_analysis_also_scores_and_rescoring_needs_no_raw_frames(self):
+        out = self.analyse.run(self.conn, self.cfg, self.sid)
+        sc = db.get_score(self.conn, self.sid)
+        self.assertIsNotNone(sc)
+        self.assertEqual(sc["score"], out["score"])
+        self.assertIn("refinds", sc["details"])
+        self.assertEqual(db.list_sessions(self.conn)[0]["score"], sc["score"])
+        self.assertEqual(db.scores_to_make(self.conn, sc["version"]), [])
+        # newer metric definitions: the score is out of date and is made again from the track
+        self.analyse.save_check(self.conn, self.cfg, self.sid, [], delete_video=True)   # raw frames gone
+        self.assertEqual(db.scores_to_make(self.conn, sc["version"] + 1), [self.sid])
+        from aimcoach.analysis import metrics
+        old = metrics.VERSION
+        metrics.VERSION = old + 1
+        try:
+            self.assertEqual(self.analyse.score_outdated(self.conn), [self.sid])
+            self.assertEqual(db.get_score(self.conn, self.sid)["version"], old + 1)
+        finally:
+            metrics.VERSION = old
+        db.delete_session(self.conn, self.sid)
+        self.assertIsNone(db.get_score(self.conn, self.sid))
+
     def test_cancel(self):
         with self.assertRaises(self.analyse.AnalysisError):
             self.analyse.run(self.conn, self.cfg, self.sid, cancelled=lambda: True)
@@ -433,6 +468,9 @@ class AnalysisServerTests(unittest.TestCase):
         row = self.req("GET", "/api/sessions")[1]["sessions"][0]
         self.assertIsNotNone(row["seen_pct"])
         self.assertIsNone(row["checked_at"])
+        self.assertIn("score", row)
+        self.assertIsNotNone(d["score"])
+        self.assertIn("refinds", d["score"])
 
     def test_check_rerun_and_refusals(self):
         self.start()
@@ -494,10 +532,11 @@ class MigrationTests(unittest.TestCase):
             conn.commit()
             conn.close()
             conn = db.init_db(path)
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], len(db.MIGRATIONS))
             rows = db.list_sessions(conn)
             self.assertEqual(len(rows), 1)
             self.assertIsNone(rows[0]["seen_pct"])
+            self.assertIsNone(rows[0]["score"])
             conn.close()
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

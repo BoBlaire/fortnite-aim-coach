@@ -480,6 +480,8 @@ class App:
         return {"id": sid, "status": status, "warnings": warnings, "frames": cs["frames"], "fps": cs["fps"]}
 
     def sessions_list(self, q) -> dict:
+        if self.analysis_available()[0]:
+            analyse.score_outdated(self.conn())     # fast (about 25 ms a session); no raw frames needed
         ok, msg = self.capture_available()
         return {"sessions": db.list_sessions(self.conn()), "inputs": self.session_inputs(),
                 "capture": {"ok": ok, "message": msg}, "hotkeys": self.cfg.raw["hotkeys"],
@@ -504,6 +506,10 @@ class App:
             at = (records[i][0] - t0) / 1e9 if i < len(records) else None
             s["stills"].append({"name": name, "at_s": None if at is None else round(max(0.0, at), 2)})
         s["analysis"] = self._analysis_view(s, records, t0)
+        if s["analysis"] and self.analysis_available()[0]:
+            analyse.score_outdated(self.conn())
+        sc = db.get_score(self.conn(), s["id"])
+        s["score"] = sc["details"] if sc else None
         return {"session": s}
 
     def _analysis_view(self, s: dict, records, t0: int) -> dict | None:
